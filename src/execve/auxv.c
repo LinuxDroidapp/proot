@@ -23,10 +23,14 @@
 #include <linux/auxvec.h>  /* AT_*,  */
 #include <assert.h>        /* assert(3),  */
 #include <errno.h>         /* E*,  */
-#include <unistd.h>        /* write(3), close(3), */
+#include <unistd.h>        /* read(2), write(2), close(2), geteuid(2), fchown(2), */
 #include <sys/types.h>     /* open(2), */
-#include <sys/stat.h>      /* open(2), */
+#include <sys/stat.h>      /* open(2), fstat(2), */
 #include <fcntl.h>         /* open(2), */
+#include <stdint.h>        /* uint*_t, */
+#include <stdio.h>         /* snprintf(3), */
+#include <string.h>        /* memcpy(3), */
+#include <sys/uio.h>       /* process_vm_readv(2), struct iovec, */
 
 #include "execve/auxv.h"
 #include "syscall/sysnum.h"
@@ -34,7 +38,9 @@
 #include "tracee/mem.h"
 #include "tracee/reg.h"
 #include "tracee/abi.h"
+#include "path/temp.h"
 #include "arch.h"
+#include "build.h"         /* HAVE_PROCESS_VM, */
 
 
 /**
@@ -70,17 +76,109 @@ int add_elf_aux_vector(ElfAuxVector **vectors, word_t type, word_t value)
 	return 0;
 }
 
+/* The words of the initial stack -- argc, argv[], envp[], auxv[] --
+ * are loaded by chunks, which spares a process_vm_readv(2) per word.
+ * A chunk never spans a CHUNK_SIZE boundary, hence never two pages:
+ * the stack ends with the strings these arrays point to, a read that
+ * went beyond its last page would fail.  */
+#define CHUNK_SIZE 1024
+
+typedef struct {
+	const Tracee *tracee;
+	word_t address; /* Address of the loaded chunk in the tracee.  */
+	size_t size;    /* Size of the loaded chunk, 0 if none.  */
+	uint8_t data[CHUNK_SIZE];
+} WordCache;
+
+/**
+ * Load in @cache the chunk of the memory of @cache->tracee that starts
+ * at the given @address.  This function returns -1 if it couldn't be
+ * loaded at once, otherwise 0.
+ */
+static int load_chunk(WordCache *cache, word_t address)
+{
+#if defined(HAVE_PROCESS_VM)
+	size_t size = CHUNK_SIZE - address % CHUNK_SIZE;
+	struct iovec local;
+	struct iovec remote;
+	ssize_t status;
+
+	local.iov_base = cache->data;
+	local.iov_len  = size;
+
+	remote.iov_base = (void *) address;
+	remote.iov_len  = size;
+
+	status = process_vm_readv(cache->tracee->pid, &local, 1, &remote, 1, 0);
+	if (status == (ssize_t) size) {
+		cache->address = address;
+		cache->size    = size;
+		return 0;
+	}
+#else
+	(void) address;
+#endif
+
+	cache->size = 0;
+	return -1;
+}
+
+/**
+ * Put in @value the word at the given @address in the memory of
+ * @cache->tracee, loading the chunk it lies in unless @cache already
+ * holds it.  This function returns -errno if an error occurred,
+ * otherwise 0.
+ */
+static int read_word(WordCache *cache, word_t address, word_t *value)
+{
+	const size_t word_size = sizeof_word(cache->tracee);
+	size_t offset;
+
+	if (   cache->size == 0
+	    || address < cache->address
+	    || address - cache->address > cache->size - word_size) {
+		/* Read this word alone when its chunk can't be loaded,
+		 * as before chunks were used: process_vm_readv(2) may
+		 * be missing, or a misaligned word may span a chunk
+		 * boundary.  This fails silently, the callers report
+		 * nothing either.  */
+		if (load_chunk(cache, address) < 0 || cache->size < word_size) {
+			cache->size = 0;
+			errno = 0;
+			*value = peek_word(cache->tracee, address);
+			return (errno != 0 ? -errno : 0);
+		}
+	}
+
+	offset = address - cache->address;
+	if (word_size == sizeof(uint32_t)) {
+		uint32_t value32;
+
+		memcpy(&value32, &cache->data[offset], sizeof(value32));
+		*value = value32;
+	}
+	else
+		memcpy(value, &cache->data[offset], sizeof(*value));
+
+	return 0;
+}
+
 /**
  * Get the address of the the ELF auxiliary vectors table for the
  * given @tracee.  This function returns 0 if an error occurred.
  */
 word_t get_elf_aux_vectors_address(const Tracee *tracee)
 {
+	WordCache cache;
 	word_t address;
 	word_t data;
+	int status;
 
 	/* Sanity check: this works only in execve sysexit.  */
 	assert(IS_IN_SYSEXIT2(tracee, PR_execve));
+
+	cache.tracee = tracee;
+	cache.size   = 0;
 
 	/* Right after execve, the stack layout is:
 	 *
@@ -89,8 +187,8 @@ word_t get_elf_aux_vectors_address(const Tracee *tracee)
 	address = peek_reg(tracee, CURRENT, STACK_POINTER);
 
 	/* Read: argc */
-	data = peek_word(tracee, address);
-	if (errno != 0)
+	status = read_word(&cache, address, &data);
+	if (status < 0)
 		return 0;
 
 	/* Skip: argc, argv, 0 */
@@ -98,8 +196,8 @@ word_t get_elf_aux_vectors_address(const Tracee *tracee)
 
 	/* Skip: envp, 0 */
 	do {
-		data = peek_word(tracee, address);
-		if (errno != 0)
+		status = read_word(&cache, address, &data);
+		if (status < 0)
 			return 0;
 		address += sizeof_word(tracee);
 	} while (data != 0);
@@ -118,7 +216,11 @@ ElfAuxVector *fetch_elf_aux_vectors(const Tracee *tracee, word_t address)
 {
 	ElfAuxVector *vectors = NULL;
 	ElfAuxVector vector;
+	WordCache cache;
 	int status;
+
+	cache.tracee = tracee;
+	cache.size   = 0;
 
 	/* It is assumed the sentinel always exists.  */
 	vectors = talloc_array(tracee->ctx, ElfAuxVector, 1);
@@ -128,16 +230,16 @@ ElfAuxVector *fetch_elf_aux_vectors(const Tracee *tracee, word_t address)
 	vectors[0].value = 0;
 
 	while (1) {
-		vector.type = peek_word(tracee, address);
-		if (errno != 0)
+		status = read_word(&cache, address, &vector.type);
+		if (status < 0)
 			return NULL;
 		address += sizeof_word(tracee);
 
 		if (vector.type == AT_NULL)
 			break; /* Already added.  */
 
-		vector.value = peek_word(tracee, address);
-		if (errno != 0)
+		status = read_word(&cache, address, &vector.value);
+		if (status < 0)
 			return NULL;
 		address += sizeof_word(tracee);
 
@@ -150,35 +252,173 @@ ElfAuxVector *fetch_elf_aux_vectors(const Tracee *tracee, word_t address)
 }
 
 /**
- * Push ELF auxiliary @vectors to the given @address in @tracee's
- * memory.  This function returns -errno if an error occurred,
- * otherwise 0.
+ * Return the @index-th word of @data, an array of words of @word_size
+ * bytes.
  */
-int push_elf_aux_vectors(const Tracee* tracee, ElfAuxVector *vectors, word_t address)
+static word_t load_word(size_t word_size, const uint8_t *data, size_t index)
 {
+	word_t value;
+
+	if (word_size == sizeof(uint32_t)) {
+		uint32_t value32;
+
+		memcpy(&value32, &data[index * word_size], sizeof(value32));
+		value = value32;
+	}
+	else
+		memcpy(&value, &data[index * word_size], sizeof(value));
+
+	return value;
+}
+
+/**
+ * Store @value as the @index-th word of @data, an array of words of
+ * @word_size bytes.
+ */
+static void store_word(size_t word_size, uint8_t *data, size_t index, word_t value)
+{
+	if (word_size == sizeof(uint32_t)) {
+		uint32_t value32 = value;
+
+		memcpy(&data[index * word_size], &value32, sizeof(value32));
+	}
+	else
+		memcpy(&data[index * word_size], &value, sizeof(value));
+}
+
+/**
+ * Push ELF auxiliary @vectors to the given @address in @tracee's
+ * memory, all at once.  This function returns -errno if an error
+ * occurred, otherwise 0.
+ */
+int push_elf_aux_vectors(Tracee *tracee, ElfAuxVector *vectors, word_t address)
+{
+	const size_t word_size = sizeof_word(tracee);
+	size_t nb_vectors;
+	uint8_t *data;
 	size_t i;
 
-	for (i = 0; vectors[i].type != AT_NULL; i++) {
-		poke_word(tracee, address, vectors[i].type);
-		if (errno != 0)
-			return -errno;
-		address += sizeof_word(tracee);
+	/* Count the vectors, including the sentinel.  */
+	for (nb_vectors = 1; vectors[nb_vectors - 1].type != AT_NULL; nb_vectors++)
+		;
 
-		poke_word(tracee, address, vectors[i].value);
-		if (errno != 0)
-			return -errno;
-		address += sizeof_word(tracee);
+	data = talloc_size(tracee->ctx, 2 * nb_vectors * word_size);
+	if (data == NULL)
+		return -ENOMEM;
+
+	for (i = 0; i < nb_vectors - 1; i++) {
+		store_word(word_size, data, 2 * i, vectors[i].type);
+		store_word(word_size, data, 2 * i + 1, vectors[i].value);
 	}
 
-	poke_word(tracee, address, AT_NULL);
-	if (errno != 0)
-		return -errno;
-	address += sizeof_word(tracee);
+	store_word(word_size, data, 2 * i, AT_NULL);
+	store_word(word_size, data, 2 * i + 1, 0);
 
-	poke_word(tracee, address, 0);
-	if (errno != 0)
-		return -errno;
-	address += sizeof_word(tracee);
+	return write_data(tracee, address, data, 2 * nb_vectors * word_size);
+}
 
-	return 0;
+/**
+ * Create a file with the ELF auxiliary vectors of the given @program,
+ * formatted as in "/proc/<PID>/auxv".  The ones the kernel shows there
+ * describe the loader, since this is what it executed: a debugger that
+ * attaches to @program would neither find where it lies in memory, nor
+ * its shared libraries.  They are the kernel's own ones nonetheless,
+ * where only the values the loader changes are replaced: the vectors in
+ * the memory of @program can't be used, it may have moved or overwritten
+ * them since it was started.  This function returns NULL if there's
+ * nothing to replace or if an error occurred, otherwise the path to this
+ * file, that is removed once this path (attached to @context) is freed.
+ */
+char *create_auxv_file(TALLOC_CTX *context, const Tracee *program)
+{
+	const size_t word_size = program->program_auxv.word_size;
+	uint8_t data[1024]; /* 1024 > sizeof(mm_struct.saved_auxv) */
+	char *file_path;
+	char proc_path[64]; /* 64 > sizeof("/proc//auxv") + sizeof(#ULONG_MAX) */
+	struct stat stat;
+	ssize_t status;
+	ssize_t size;
+	size_t i;
+	int fd;
+
+	/* The kernel executed @program itself.  */
+	if (word_size == 0)
+		return NULL;
+
+	(void) snprintf(proc_path, sizeof(proc_path), "/proc/%d/auxv", program->pid);
+	fd = open(proc_path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return NULL;
+
+	size = read(fd, data, sizeof(data));
+	if (size > 0 && fstat(fd, &stat) < 0)
+		size = -1;
+	(void) close(fd);
+	if (size <= 0)
+		return NULL;
+
+	for (i = 0; (i + 2) * word_size <= (size_t) size; i += 2) {
+		const word_t type = load_word(word_size, data, i);
+		word_t value;
+
+		if (type == AT_NULL)
+			break;
+
+		switch (type) {
+		case AT_PHDR:
+			value = program->program_auxv.phdr;
+			break;
+
+		case AT_PHENT:
+			value = program->program_auxv.phent;
+			break;
+
+		case AT_PHNUM:
+			value = program->program_auxv.phnum;
+			break;
+
+		case AT_ENTRY:
+			value = program->program_auxv.entry;
+			break;
+
+		case AT_BASE:
+			value = program->program_auxv.base;
+			break;
+
+		case AT_EXECFN:
+			value = program->execfn_addr;
+			break;
+
+		default:
+			continue;
+		}
+
+		store_word(word_size, data, i + 1, value);
+	}
+
+	file_path = (char *) create_temp_file(context, "auxv");
+	if (file_path == NULL)
+		return NULL;
+
+	fd = open(file_path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		goto error;
+
+	/* The user of @program can read the original.  This one belongs to
+	 * the user of PRoot, which can be root.  */
+	status = 0;
+	if (stat.st_uid != geteuid())
+		status = fchown(fd, stat.st_uid, stat.st_gid);
+
+	if (status == 0)
+		status = write(fd, data, size);
+	(void) close(fd);
+	if (status != size)
+		goto error;
+
+	return file_path;
+
+error:
+	talloc_free(file_path);
+	return NULL;
 }

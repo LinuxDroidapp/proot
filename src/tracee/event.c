@@ -62,13 +62,25 @@
 static bool seccomp_after_ptrace_enter = false;
 static bool seccomp_ptrace_event_supported = false;
 
-/* Whether the kernel lets PTRACE_GETEVENTMSG read the message of the
- * last ptrace event, see handle_tracee_event().  */
-static enum {
-	EVENTMSG_UNKNOWN = 0,
-	EVENTMSG_RELIABLE,
-	EVENTMSG_LOST,
-} eventmsg_state = EVENTMSG_UNKNOWN;
+/**
+ * Return true if the running kernel is older than Linux @major.@minor,
+ * false if its version is unknown.
+ */
+bool is_kernel_older_than(int major, int minor)
+{
+	static int kernel_major = 0, kernel_minor = 0;
+	static bool is_known = false;
+	struct utsname uts;
+
+	if (!is_known) {
+		if (uname(&uts) < 0)
+			return false;
+		sscanf(uts.release, "%d.%d", &kernel_major, &kernel_minor);
+		is_known = true;
+	}
+
+	return (kernel_major < major) || (kernel_major == major && kernel_minor < minor);
+}
 
 /**
  * Return true if the running kernel is new enough to generate
@@ -79,13 +91,7 @@ static enum {
  */
 static bool kernel_supports_ptrace_event_seccomp(void)
 {
-	struct utsname uts;
-	int major = 0, minor = 0;
-
-	if (uname(&uts) < 0)
-		return true; /* assume supported if uname fails */
-	sscanf(uts.release, "%d.%d", &major, &minor);
-	return (major > 3) || (major == 3 && minor >= 5);
+	return !is_kernel_older_than(3, 5);
 }
 
 /**
@@ -105,6 +111,9 @@ int launch_process(Tracee *tracee, char *const argv[])
 	 * translated until they are closed. */
 	if (tracee->verbose > 0)
 		list_open_fd(tracee);
+
+	/* The child installs the seccomp filter, see below.  */
+	remember_filtered_sysnums(tracee);
 
 	pid = fork();
 	switch(pid) {
@@ -160,6 +169,31 @@ int launch_process(Tracee *tracee, char *const argv[])
 
 	/* Never reached.  */
 	return -ENOSYS;
+}
+
+/**
+ * Set the ptrace @options of the tracee @pid, plus PTRACE_O_EXITKILL
+ * when the kernel supports it.  This function returns the result of
+ * ptrace(PTRACE_SETOPTIONS).
+ */
+static long set_ptrace_options(pid_t pid, unsigned long options)
+{
+	long status;
+
+	/* PRoot kills all tracees when it exits or gets a fatal
+	 * signal it can handle, but not when it is killed by SIGKILL
+	 * -- the OOM killer, an Android app that stops its PRoot
+	 * process, ... -- and then the tracees would keep running
+	 * untraced: every syscall of PRoot's seccomp filter fails with
+	 * ENOSYS, or, without seccomp, paths aren't translated at all.
+	 * Let the kernel kill them in this case too.  This option is
+	 * inherited by the auto-attached children.  */
+	status = ptrace(PTRACE_SETOPTIONS, pid, NULL, options | PTRACE_O_EXITKILL);
+	if (status >= 0)
+		return status;
+
+	/* PTRACE_O_EXITKILL requires Linux >= 3.8.  */
+	return ptrace(PTRACE_SETOPTIONS, pid, NULL, options);
 }
 
 /* Send the KILL signal to all tracees when PRoot has received a fatal
@@ -304,12 +338,34 @@ static void check_architecture(Tracee *tracee)
 }
 
 /**
+ * Tell whether @tracee has to remain stopped by the given event
+ * (@tracee_status) until PRoot knows its parent, see hold_child().  The
+ * first event of a new tracee is usually a SIGSTOP, but SIGCONT cancels
+ * it: when the process or the group a new tracee belongs to gets this
+ * signal, its first event can be any other one.
+ */
+static bool has_to_be_held(const Tracee *tracee, int tracee_status)
+{
+	int event = (tracee_status & 0xfff00) >> 8;
+
+	/* It can't be helped anymore if it is exiting, and its syscalls
+	 * are reported only once PRoot has restarted it.  */
+	return (tracee->exe == NULL
+		&& WIFSTOPPED(tracee_status)
+		&& event != (SIGTRAP | PTRACE_EVENT_EXIT << 8)
+		&& event != (SIGTRAP | 0x80));
+}
+
+/**
  * Wait then handle any event from any tracee.  This function returns
  * the exit status of the last terminated program.
  */
 int event_loop()
 {
+	/* See give_up_killed_creators().  */
+	const bool is_vfork_unkillable = is_kernel_older_than(3, 3);
 	struct sigaction signal_action;
+	sigset_t handled_signals;
 	long status;
 	int signum;
 
@@ -326,6 +382,9 @@ int event_loop()
 	status = sigfillset(&signal_action.sa_mask);
 	if (status < 0)
 		note(NULL, WARNING, SYSTEM, "sigfillset()");
+
+	/* Signals PRoot has its own handler for, see below.  */
+	sigemptyset(&handled_signals);
 
 	/* Handle all signals.  */
 	for (signum = 0; signum < SIGRTMAX; signum++) {
@@ -368,6 +427,9 @@ int event_loop()
 		status = sigaction(signum, &signal_action, NULL);
 		if (status < 0 && errno != EINVAL)
 			note(NULL, WARNING, SYSTEM, "sigaction(%d)", signum);
+
+		if (status == 0 && signal_action.sa_sigaction != (void *)SIG_IGN)
+			sigaddset(&handled_signals, signum);
 	}
 
 	/* Shadow pipes must be released even when no tracee is running:
@@ -385,16 +447,39 @@ int event_loop()
 	status = sigaction(SIGALRM, &signal_action, NULL);
 	if (status < 0)
 		note(NULL, WARNING, SYSTEM, "sigaction(SIGALRM)");
+	sigaddset(&handled_signals, SIGALRM);
+
+	/* The signal mask survives execve(2), and the one PRoot was
+	 * started with may block some of the signals handled above.
+	 * That is the case when an Android app starts PRoot through
+	 * ProcessBuilder: its Java threads block SIGQUIT, SIGUSR1 and
+	 * SIGPIPE, so SIGQUIT wouldn't kill the tracees, it would stay
+	 * pending forever.  A launcher that blocks SIGALRM would also
+	 * silence the shadow pipe timer, leaving the writers it exists
+	 * for blocked.  Unblock these handlers -- a signal that is
+	 * already pending is delivered now -- for PRoot only: the
+	 * first tracee, forked before this point, keeps the mask it
+	 * inherited, like any program started from there.  */
+	status = sigprocmask(SIG_UNBLOCK, &handled_signals, NULL);
+	if (status < 0)
+		note(NULL, WARNING, SYSTEM, "sigprocmask()");
 
 	while (1) {
+		bool has_to_check_again;
 		int tracee_status;
 		Tracee *tracee;
 		int saved_errno;
-		int signal;
 		pid_t pid;
 
 		/* This is the only safe place to free tracees.  */
 		free_terminated_tracees();
+
+		/* Some of them might have been creating a child.  */
+		has_to_check_again = is_vfork_unkillable && give_up_killed_creators();
+		kill_lost_children();
+
+		/* Some others might be running without being traced.  */
+		has_to_check_again |= stop_awaited_children();
 
 		/* Release shadow pipe read ends that are of no use
 		 * anymore.  */
@@ -402,21 +487,26 @@ int event_loop()
 
 		/* As long as shadows are held, wake up periodically to
 		 * re-check them; the tracees concerned may all be
-		 * blocked, in which case no event is ever coming.  The
-		 * timer is disarmed as soon as waitpid(2) returns, so
-		 * SIGALRM cannot interfere with the ptrace helpers that
-		 * do their own waitpid(2).  */
-		shadow_pipes_set_timer(shadow_pipes_held());
+		 * blocked, in which case no event is ever coming.  Once
+		 * waitpid(2) returned, the timer is stopped only if it
+		 * is about to expire: doing so for each event would cost
+		 * two syscalls every time.  This is also how the new
+		 * children and their creators get checked again.  */
+		shadow_pipes_start_timer(has_to_check_again);
 
 		/* Wait for the next tracee's stop. */
 		pid = waitpid(-1, &tracee_status, __WALL);
 		saved_errno = errno;
-		shadow_pipes_set_timer(false);
+		shadow_pipes_defer_timer();
 		errno = saved_errno;
 
 		if (pid < 0) {
 			if (errno == EINTR)
 				continue;
+
+			shadow_pipes_stop_timer();
+			errno = saved_errno;
+
 			if (errno != ECHILD) {
 				note(NULL, ERROR, SYSTEM, "waitpid()");
 				return EXIT_FAILURE;
@@ -437,27 +527,54 @@ int event_loop()
 
 		tracee->running = false;
 
-		/* Fix up the registers of a new child at its first
-		 * stop (see attach_child()), before anything looks at
-		 * them, its ptracer included.  */
-		if (WIFSTOPPED(tracee_status))
-			restore_child_regs_after_seccomp(tracee);
-
-		status = notify_extensions(tracee, NEW_STATUS, tracee_status, 0);
-		if (status != 0)
+		/* Stop this tracee until PRoot has received the
+		 * EVENT_*FORK|CLONE notification, unless that
+		 * notification came without the child's PID and its
+		 * parent can't go on before the child has run (see
+		 * new_child()).  */
+		if (has_to_be_held(tracee, tracee_status)) {
+			hold_child(tracee, tracee_status);
+			adopt_held_children();
 			continue;
-
-		if (tracee->as_ptracee.ptracer != NULL) {
-			bool keep_stopped = handle_ptracee_event(tracee, tracee_status);
-			if (keep_stopped)
-				continue;
 		}
 
-		signal = handle_tracee_event(tracee, tracee_status);
-		(void) restart_tracee(tracee, signal);
+		if (tracee->is_first_stop_awaited)
+			end_first_stop_wait(tracee);
+
+		dispatch_event(tracee, tracee_status);
 	}
 
 	return last_exit_status;
+}
+
+/**
+ * Let everything that is interested in the current event
+ * (@tracee_status) of the given @tracee handle it, then restart @tracee
+ * unless it has to remain stopped.
+ */
+void dispatch_event(Tracee *tracee, int tracee_status)
+{
+	int signal;
+	int status;
+
+	/* Fix up the registers of a new child at its first stop (see
+	 * attach_child()), before anything looks at them, its ptracer
+	 * included.  */
+	if (WIFSTOPPED(tracee_status))
+		restore_child_regs_after_seccomp(tracee);
+
+	status = notify_extensions(tracee, NEW_STATUS, tracee_status, 0);
+	if (status != 0)
+		return;
+
+	if (tracee->as_ptracee.ptracer != NULL) {
+		bool keep_stopped = handle_ptracee_event(tracee, tracee_status);
+		if (keep_stopped)
+			return;
+	}
+
+	signal = handle_tracee_event(tracee, tracee_status);
+	(void) restart_tracee(tracee, signal);
 }
 
 /**
@@ -513,6 +630,20 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 		VERBOSE(tracee, (int) (tracee->vpid != 1),
 			"vpid %" PRIu64 ": terminated with signal %d",
 			tracee->vpid, WTERMSIG(tracee_status));
+
+		/* PRoot exits with the status of the last tracee that
+		 * exited, so the death of the program it was asked to
+		 * run -- the first tracee -- by a signal was left out:
+		 * PRoot exited with 0 after a crash, as Android's crash
+		 * handler runs in children that exit first, or with 255
+		 * when no tracee exited.  It is reported the way shells
+		 * do now, unless PRoot sent this signal itself, to every
+		 * tracee, when it received a fatal one.  The deaths of
+		 * the other tracees are left out still: "kill $!" of a
+		 * job doesn't make a shell script fail.  */
+		if (tracee->vpid == 1 && !were_all_tracees_killed())
+			last_exit_status = 128 + WTERMSIG(tracee_status);
+
 		terminate_tracee(tracee);
 	}
 	else if (WIFSTOPPED(tracee_status)) {
@@ -547,11 +678,11 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 			deliver_sigtrap = true;
 
 			/* Try to enable seccomp mode 2...  */
-			status = ptrace(PTRACE_SETOPTIONS, tracee->pid, NULL,
+			status = set_ptrace_options(tracee->pid,
 					default_ptrace_options | PTRACE_O_TRACESECCOMP);
 			if (status < 0) {
 				/* ... otherwise use default options only.  */
-				status = ptrace(PTRACE_SETOPTIONS, tracee->pid, NULL,
+				status = set_ptrace_options(tracee->pid,
 						default_ptrace_options);
 				if (status < 0) {
 					note(tracee, ERROR, SYSTEM, "ptrace(PTRACE_SETOPTIONS)");
@@ -661,6 +792,13 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 					assert(!seccomp_after_ptrace_enter);
 					tracee->seccomp_already_handled_enter = false;
 					tracee->restart_how = PTRACE_SYSCALL;
+
+					/* This is not the exit stage yet, as
+					 * assumed above.  Remember that it was
+					 * asked for: the events reported before
+					 * it, like the one of a fork, would
+					 * restart this tracee without it.  */
+					tracee->sysexit_pending = true;
 				}
 
 				/* This syscall has disabled seccomp.  */
@@ -684,7 +822,7 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 
 		case SIGTRAP | PTRACE_EVENT_SECCOMP2 << 8:
 		case SIGTRAP | PTRACE_EVENT_SECCOMP << 8: {
-			unsigned long flags = 0;
+			int flags;
 
 			signal = 0;
 
@@ -715,48 +853,52 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 
 			/* Use the common ptrace flow if seccomp was
 			 * explicitely disabled for this tracee.  */
-			if (tracee->seccomp != ENABLED)
+			if (tracee->seccomp != ENABLED) {
+				/* If the ptrace sysenter stop is the first one
+				 * on this kernel, there was none because the
+				 * syscalls of this tracee weren't traced: it
+				 * is either a new one that was never stopped
+				 * so far (see await_first_stop()), or its
+				 * ptracer single-steps it.  The next stop is
+				 * the sysexit one, so do the work here.  */
+				if (seccomp_after_ptrace_enter)
+					translate_syscall(tracee);
 				break;
+			}
 
-			status = ptrace(PTRACE_GETEVENTMSG, tracee->pid, NULL, &flags);
+			/* The kernel reports the data the filter returned
+			 * for this syscall, ie. its flags, but PRoot knows
+			 * them already (see remember_filtered_sysnums()),
+			 * which spares a PTRACE_GETEVENTMSG request per stop:
+			 * the registers are needed anyway.  Moreover this
+			 * data isn't always PRoot's: some kernels (seen on
+			 * aarch64 4.14.357 builds) clear the message of the
+			 * last ptrace event on every ptrace request, and a
+			 * filter the tracee installed returns its own data
+			 * whenever it asks for SECCOMP_RET_TRACE too.  */
+			status = fetch_regs(tracee);
 			if (status < 0)
 				break;
+			tracee->regs_fetched_at_stop = true;
 
-			/* Some kernels (seen on aarch64 4.14.357 builds)
-			 * clear the message of the last ptrace event on
-			 * every ptrace request, so reading it always
-			 * yields 0 and the flags of the filter are lost.
-			 * PRoot knows them anyway: the filter was built
-			 * from its own lists.  Tell such kernels apart on
-			 * the first stop of a syscall listed with
-			 * FILTER_SYSEXIT; that very stop and all the later
-			 * ones then rely on the lists, which costs one more
-			 * ptrace request per stop on those kernels only.  */
-			if (eventmsg_state != EVENTMSG_RELIABLE && fetch_regs(tracee) >= 0) {
-				int expected = filtered_sysnum_flags(tracee, get_sysnum(tracee, CURRENT));
-
-				if (eventmsg_state == EVENTMSG_UNKNOWN && (expected & FILTER_SYSEXIT) != 0) {
-					if ((flags & FILTER_SYSEXIT) != 0)
-						eventmsg_state = EVENTMSG_RELIABLE;
-					else {
-						eventmsg_state = EVENTMSG_LOST;
-						VERBOSE(tracee, 1, "this kernel loses ptrace event messages "
-							"(PTRACE_GETEVENTMSG reads 0), working around it");
-					}
-				}
-
-				if (eventmsg_state != EVENTMSG_RELIABLE)
-					flags |= expected;
-			}
+			flags = filtered_sysnum_flags(get_sysnum(tracee, CURRENT));
 
 			/* Use the common ptrace flow when
 			 * sysexit has to be handled.  */
 			if ((flags & FILTER_SYSEXIT) != 0 || sysexit_necessary) {
+				bool finished = false;
+
 				if (seccomp_after_ptrace_enter) {
 					tracee->restart_how = PTRACE_SYSCALL;
-					translate_syscall(tracee);
+					if (sysexit_necessary)
+						translate_syscall(tracee);
+					else
+						finished = translate_whole_syscall(tracee);
 				}
-				tracee->restart_how = PTRACE_SYSCALL;
+
+				/* Don't stop at sysexit if it was
+				 * handled right now.  */
+				tracee->restart_how = (finished ? PTRACE_CONT : PTRACE_SYSCALL);
 				break;
 			}
 
@@ -813,22 +955,10 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 			break;
 
 		case SIGSTOP:
-			/* Stop this tracee until PRoot has received
-			 * the EVENT_*FORK|CLONE notification.  */
-			if (tracee->exe == NULL) {
-				tracee->sigstop = SIGSTOP_PENDING;
-				signal = -1;
-
-				/* Unless that notification came without
-				 * the child's PID and its parent can't go
-				 * on before the child has run (see
-				 * new_child()).  */
-				adopt_held_children();
-			}
-
 			/* For each tracee, the first SIGSTOP
-			 * is only used to notify the tracer.  */
-			if (tracee->sigstop == SIGSTOP_IGNORED) {
+			 * is only used to notify the tracer.  The ones
+			 * sent by PRoot are never meant for the tracee.  */
+			if (tracee->sigstop == SIGSTOP_IGNORED || is_stopped_by_proot(tracee)) {
 				tracee->sigstop = SIGSTOP_ALLOWED;
 				signal = 0;
 			}
@@ -851,7 +981,9 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
 				 * Execute exit handler now if seccomp triggered sysexit skip.  */
 				if (!IS_IN_SYSENTER(tracee)) {
 					VERBOSE(tracee, 1, "Handling syscall exit from SIGSYS");
+					tracee->sysexit_from_sigsys = true;
 					translate_syscall(tracee);
+					tracee->sysexit_from_sigsys = false;
 					/* The synthesized sysexit above runs the regular
 					 * sysexit handlers; for fully-emulated calls (e.g.
 					 * setresgid) those poke SYSARG_RESULT.  On ARM/ARM64
@@ -937,14 +1069,14 @@ bool seccomp_ptrace_event_is_supported()
 /**
  * Restart the given @tracee with the specified @signal.  This
  * function returns false if the tracee was not restarted (error or
- * put in the "waiting for ptracee" state), otherwise true.
+ * put in the "stopped" state), otherwise true.
  */
 bool restart_tracee(Tracee *tracee, int signal)
 {
 	int status;
 
-	/* Put in the "stopped"/"waiting for ptracee" state?.  */
-	if (tracee->as_ptracer.wait_pid != 0 || signal == -1)
+	/* Put in the "stopped" state?.  */
+	if (signal == -1)
 		return false;
 
 	/* Restart the tracee and stop it at the next instruction, or
@@ -957,6 +1089,7 @@ bool restart_tracee(Tracee *tracee, int signal)
 	tracee->last_restart_how = tracee->restart_how;
 	tracee->restart_how = 0;
 	tracee->running = true;
+	tracee->regs_fetched_at_stop = false;
 
 	return true;
 }

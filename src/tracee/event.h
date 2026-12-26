@@ -29,9 +29,11 @@
 
 extern int launch_process(Tracee *tracee, char *const argv[]);
 extern int event_loop();
+extern void dispatch_event(Tracee *tracee, int tracee_status);
 extern int handle_tracee_event(Tracee *tracee, int tracee_status);
 extern bool restart_tracee(Tracee *tracee, int signal);
 extern bool seccomp_event_happens_after_enter_sigtrap();
 extern bool seccomp_ptrace_event_is_supported();
+extern bool is_kernel_older_than(int major, int minor);
 
 #endif /* TRACEE_EVENT_H */

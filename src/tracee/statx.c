@@ -1,15 +1,75 @@
 #include <errno.h>          /* E*, */
+#include <signal.h>         /* SIGSYS, */
 #include <sys/sysmacros.h>  /* major, minor, */
 
 #include "tracee/statx.h"
 #include "tracee/mem.h"
 
+/**
+ * Tell whether the kernel didn't perform the statx(2) that @tracee is
+ * leaving, since the outer seccomp policy raised SIGSYS instead.  Kernels
+ * report the exit stage in this case too, with the registers @tracee made
+ * this syscall with, then they deliver the signal.
+ */
+static bool is_statx_canceled(const Tracee *tracee)
+{
+	int result = (int) peek_reg(tracee, CURRENT, SYSARG_RESULT);
+
+	/* This isn't a result, but the number of the syscall on x86, and
+	 * the first argument on ARM.  */
+	if (tracee->sysexit_from_sigsys || result > 0)
+		return true;
+
+#if defined(ARCH_ARM_EABI) || defined(ARCH_ARM64)
+	/* Descriptor 0 looks like a success.  */
+	if (result == 0 && (int) peek_reg(tracee, ORIGINAL, SYSARG_1) == 0) {
+		unsigned long long signals;
+
+		return (read_proc_status_field(tracee->pid, "SigPnd: %llx", &signals)
+			&& (signals & (1ULL << (SIGSYS - 1))) != 0);
+	}
+#endif
+	return false;
+}
+
 int handle_statx_syscall(Tracee *tracee, bool from_sigsys) {
 	RegVersion regVersion = from_sigsys ? CURRENT : ORIGINAL;
-	struct statx_syscall_state state = {};
+	struct statx_syscall_state state = { .fd = -1 };
 	char guest_path[PATH_MAX] = {};
 	struct stat stat_buf = {};
-	bool do_fstat = false;
+
+	/* The kernel's answer stands, unless statx() itself is missing:
+	 * ENOSYS before Linux 4.11, or EPERM when a seccomp policy
+	 * denies it (container runtimes, systemd), as Rust's standard
+	 * library assumes too -- PRoot gets to see this latter only when
+	 * it runs without seccomp, otherwise the policy outranks the
+	 * filter of PRoot.  Then it is emulated with [l]stat() below.
+	 * Any other error is about the path or the arguments: [l]stat()
+	 * would only report ENOENT once again -- after the cost of a
+	 * second path translation -- and it would turn EINVAL for
+	 * unknown flags or mask bits into a made-up success.  */
+	if (!from_sigsys) {
+		int result = (int) peek_reg(tracee, CURRENT, SYSARG_RESULT);
+
+		if (result < 0 && result != -ENOSYS && result != -EPERM)
+			return result;
+
+		/* There's no answer yet: handle_seccomp_event() is about
+		 * to emulate this syscall.  Don't do it twice: extensions
+		 * may chain another syscall, and it needs what is in the
+		 * register of the result, see above.  */
+		if (is_statx_canceled(tracee))
+			return result;
+	}
+
+	/* When the kernel performed this statx() successfully, the
+	 * host path it looked at is the one the enter stage put in
+	 * place of the guest path: read it back rather than translating
+	 * the guest path once again.  Otherwise statx() is emulated
+	 * below, which requires a fresh translation: permissions that
+	 * fake_id0 overrode during the enter stage are restored by
+	 * now.  */
+	bool kernel_succeeded = !from_sigsys && peek_reg(tracee, CURRENT, SYSARG_RESULT) == 0;
 
 	/* Read arguments and translate path */
 	word_t flags = peek_reg(tracee, regVersion, SYSARG_3);
@@ -31,26 +91,32 @@ int handle_statx_syscall(Tracee *tracee, bool from_sigsys) {
 		/* The empty path names the cwd, which is emulated: the
 		 * guest one, not the tracee's actual cwd on the host.  */
 		if ((int) dirfd == AT_FDCWD) {
-			status = translate_path(tracee, state.host_path, AT_FDCWD, ".", !do_lstat);
+			if (kernel_succeeded)
+				status = read_path(tracee, state.host_path, peek_reg(tracee, MODIFIED, SYSARG_2));
+			else
+				status = translate_path(tracee, state.host_path, AT_FDCWD, ".", !do_lstat);
 		} else {
 			status = readlink_proc_pid_fd(tracee->pid, dirfd, state.host_path);
-			do_fstat = true;
+			state.fd = (int) dirfd;
 		}
 	} else {
 		if (status >= PATH_MAX) {
 			return -ENAMETOOLONG;
 		}
-		status = translate_path(tracee, state.host_path, dirfd, guest_path, !do_lstat);
+		if (kernel_succeeded)
+			status = read_path(tracee, state.host_path, peek_reg(tracee, MODIFIED, SYSARG_2));
+		else
+			status = translate_path(tracee, state.host_path, dirfd, guest_path, !do_lstat);
 	}
 	if (status < 0) {
 		return status;
 	}
 
-	if (from_sigsys || peek_reg(tracee, CURRENT, SYSARG_RESULT) != 0) {
+	if (!kernel_succeeded) {
 		/* Call [l]stat() on translated path */
-		if (do_fstat) {
+		if (state.fd >= 0) {
 			char link[32] = {}; /* 32 > sizeof("/proc//cwd") + sizeof(#ULONG_MAX) */
-			snprintf(link, sizeof(link), "/proc/%d/fd/%d", tracee->pid, (int) dirfd);
+			snprintf(link, sizeof(link), "/proc/%d/fd/%d", tracee->pid, state.fd);
 			status = stat(link, &stat_buf);
 		} else if (do_lstat) {
 			status = lstat(state.host_path, &stat_buf);
@@ -121,6 +187,8 @@ int handle_statx_syscall(Tracee *tracee, bool from_sigsys) {
 		}
 		state.statx_buf.stx_rdev_major = major(stat_buf.st_rdev);
 		state.statx_buf.stx_rdev_minor = minor(stat_buf.st_rdev);
+		state.statx_buf.stx_dev_major = major(stat_buf.st_dev);
+		state.statx_buf.stx_dev_minor = minor(stat_buf.st_dev);
 		state.updated_stats = true;
 	} else {
 		status = read_data(tracee, &state.statx_buf, peek_reg(tracee, ORIGINAL, SYSARG_5), sizeof(struct statx));

@@ -78,6 +78,19 @@ static void set_original_regs_after_seccomp(Tracee *tracee)
 }
 
 /**
+ * Make the syscalls that extensions chained to the one that raised the
+ * SIGSYS, while it was emulated right here: there's no exit stage to
+ * make them.  The last one gives the tracee its registers back, from
+ * the ORIGINAL ones: set_original_regs_after_seccomp() has to be called
+ * first.
+ */
+static void make_chained_syscalls_after_seccomp(Tracee *tracee)
+{
+	chain_next_syscall(tracee);
+	push_specific_regs(tracee, false);
+}
+
+/**
  * Handle SIGSYS signal that was caused by system seccomp policy.
  *
  * Return 0 to swallow signal or SIGSYS to deliver it to process.
@@ -115,21 +128,33 @@ int handle_seccomp_event(Tracee* tracee)
 #endif
 	tracee->restore_sysarg1_after_sigsys = false;
 
-	/* Save regs so they can be restored at end of replaced call.  */
-	save_current_regs(tracee, ORIGINAL_SECCOMP_REWRITE);
-
 	/* X86 uses orig_rax when selecting syscall,
 	 * however at this point we are after syscall has been rejected
-	 * and orig_rax was reset to -1.  */
+	 * and orig_rax was reset to -1 (before Linux 4.8).  */
 #if defined(ARCH_X86_64)
 	tracee->_regs[CURRENT].orig_rax = tracee->_regs[CURRENT].rax;
 #elif defined(ARCH_X86)
 	tracee->_regs[CURRENT].orig_eax = tracee->_regs[CURRENT].eax;
 #endif
 
+	/* Save regs so they can be restored at end of replaced call.
+	 * That includes orig_rax: if a signal interrupts this call, the
+	 * kernel then handles its result as the one of a syscall, ie. it
+	 * restarts the original one or makes it fail with EINTR.  */
+	save_current_regs(tracee, ORIGINAL_SECCOMP_REWRITE);
+
 	print_current_regs(tracee, 3, "seccomp SIGSYS");
 
-	return handle_seccomp_event_common(tracee);
+	ret = handle_seccomp_event_common(tracee);
+
+#ifdef HAS_POKEDATA_WORKAROUND
+	/* Writing in the tracee with this workaround cancels the syscall
+	 * the tracee is entering, but there's none here: don't make the
+	 * next one twice.  */
+	tracee->pokedata_workaround_cancelled_syscall = false;
+#endif
+
+	return ret;
 }
 
 void fix_and_restart_enosys_syscall(Tracee* tracee)
@@ -189,7 +214,9 @@ static int handle_seccomp_event_common(Tracee *tracee)
 		 * the path when the syscall is restarted.  The how.resolve
 		 * flags (RESOLVE_BENEATH, ...) are dropped: they are not
 		 * compatible with PRoot rewriting paths to absolute host
-		 * paths, and PRoot already confines resolution to the rootfs.  */
+		 * paths, and PRoot already confines resolution to the rootfs.
+		 * RESOLVE_IN_ROOT changes which file is opened though, so it
+		 * is applied right here (see resolve_openat2_in_root()).  */
 		struct proot_open_how how = {};
 		word_t how_size = peek_reg(tracee, CURRENT, SYSARG_4);
 		if (how_size > sizeof(how))
@@ -199,9 +226,20 @@ static int handle_seccomp_event_common(Tracee *tracee)
 			set_result_after_seccomp(tracee, ret);
 			break;
 		}
+
+		if ((how.resolve & RESOLVE_IN_ROOT) != 0) {
+			set_original_regs_after_seccomp(tracee);
+			ret = resolve_openat2_in_root(tracee, how.flags, how.resolve);
+			if (ret < 0) {
+				set_result_after_seccomp(tracee, ret);
+				break;
+			}
+		}
+
 		set_sysnum(tracee, PR_openat);
 		poke_reg(tracee, SYSARG_3, how.flags);
 		poke_reg(tracee, SYSARG_4, how.mode);
+		tracee->opening_with_openat2 = true;
 		restart_syscall_after_seccomp(tracee);
 		break;
 	}
@@ -220,7 +258,7 @@ static int handle_seccomp_event_common(Tracee *tracee)
 	/* The Android parent process commonly installs a seccomp
 	 * filter that traps mount/umount/pivot_root/unshare/setns
 	 * with SIGSYS.  Mirror what enter.c does for these: pretend
-	 * they succeeded and apply the mount/pivot_root binding
+	 * they succeeded and apply the mount/pivot_root/umount/unshare
 	 * emulation so sandbox helpers like bubblewrap can proceed.  */
 	case PR_mount:
 		apply_emulated_mount(tracee);
@@ -239,8 +277,19 @@ static int handle_seccomp_event_common(Tracee *tracee)
 		break;
 
 	case PR_unshare:
+		set_result_after_seccomp(tracee, apply_emulated_unshare(tracee));
+		break;
+
 	case PR_setns:
 		set_result_after_seccomp(tracee, 0);
+		break;
+
+	/* The policy refuses chroot(2) to the tracee, as the kernel
+	 * does to an unprivileged process: once the path is checked,
+	 * it fails with EPERM.  With -0, fake_id0 handles it first.  */
+	case PR_chroot:
+		set_result_after_seccomp(tracee,
+			apply_emulated_chroot(tracee, peek_reg(tracee, CURRENT, SYSARG_1), false));
 		break;
 
 	case PR_getpgrp:
@@ -602,6 +651,8 @@ static int handle_seccomp_event_common(Tracee *tracee)
 	{
 		set_original_regs_after_seccomp(tracee);
 		set_result_after_seccomp(tracee, handle_statx_syscall(tracee, true));
+		if (has_chained_syscalls(tracee))
+			make_chained_syscalls_after_seccomp(tracee);
 		break;
 	}
 
@@ -611,10 +662,22 @@ static int handle_seccomp_event_common(Tracee *tracee)
 			set_result_after_seccomp(tracee, -ENOSYS);
 			break;
 		}
+
+		/* Only 32-bit tracees have ftruncate64(2): its 64-bit
+		 * length is made of two registers, the first of which
+		 * has to be even on ARM.  Keep the sign: the kernel
+		 * refuses negative lengths.  */
+		const int64_t length = (int32_t) peek_reg(tracee, CURRENT, SYSARG_2);
+
 		set_sysnum(tracee, PR_ftruncate64);
-		poke_reg(tracee, SYSARG_3, peek_reg(tracee, CURRENT, SYSARG_2));
+#if defined(ARCH_ARM_EABI) || defined(ARCH_ARM64)
 		poke_reg(tracee, SYSARG_2, 0);
-		poke_reg(tracee, SYSARG_4, 0);
+		poke_reg(tracee, SYSARG_3, (uint32_t) length);
+		poke_reg(tracee, SYSARG_4, (uint32_t) (length >> 32));
+#else
+		poke_reg(tracee, SYSARG_2, (uint32_t) length);
+		poke_reg(tracee, SYSARG_3, (uint32_t) (length >> 32));
+#endif
 		restart_syscall_after_seccomp(tracee);
 		break;
 	}

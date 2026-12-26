@@ -29,11 +29,20 @@
  * The child's write() then returns EPIPE, causing bash to print
  * "Broken pipe" for process substitution (`echo <(echo a)`).
  *
- * The fix: at PR_close sysenter (before the fd is released), if the fd
- * is a pipe read end, proot opens its own reference via
- * /proc/<pid>/fd/<fd>.  This keeps the pipe alive so writers do not
- * get EPIPE.  We do NOT read from the shadow — the data remains in the
- * pipe buffer for any legitimate reader (diff, cat, …).
+ * The fix: at the exit stage of pipe(2) and pipe2(2), proot opens its
+ * own reference to the new read end via /proc/<pid>/fd/<fd>.  This
+ * keeps the pipe alive so writers do not get EPIPE.  We do NOT read
+ * from the shadow — the data remains in the pipe buffer for any
+ * legitimate reader (diff, cat, …).  As long as the tracees hold read
+ * ends of their own, the shadow changes nothing.
+ *
+ * The shadow is taken when the pipe is created rather than when its
+ * read end is closed: nearly every open(2) is followed by a close(2),
+ * stopping the tracees at each of them would slow everything down,
+ * whereas pipes are created seldom.  And the race happens right after
+ * the creation of the pipe: a shell closes its copy of the read end
+ * as soon as it has forked the processes of a pipeline or of a
+ * process substitution.
  *
  * A shadow only papers over a scheduling race, so it must not outlive
  * it: holding one forever hands the guest a reader that never reads,
@@ -49,9 +58,17 @@
  * readers hold their own.  The only risk of dropping one too early is
  * losing the race again, hence the checks below rather than a plain
  * timeout.
+ *
+ * Both checking and closing a shadow take the lock of the pipe though,
+ * and the kernel holds this lock while splice(2) or sendfile(2) waits
+ * for the file at the other end: a terminal nobody types on, a socket
+ * without data, or one whose peer doesn't read.  PRoot would sleep in
+ * the kernel until then, and so would all the tracees, including the
+ * one that was about to make this wait end.  So a shadow is released
+ * before the tracee enters such a syscall, see shadow_pipe_spliced().
  */
 
-#include <stdio.h>    /* snprintf, fopen, fgets, fclose */
+#include <stdio.h>    /* snprintf */
 #include <string.h>   /* strncmp */
 #include <strings.h>  /* bzero */
 #include <fcntl.h>    /* open, fcntl, O_RDONLY, O_CLOEXEC, F_GETPIPE_SZ */
@@ -61,6 +78,8 @@
 #include <limits.h>   /* PIPE_BUF */
 #include <time.h>     /* clock_gettime(2), CLOCK_MONOTONIC */
 #include <sys/ioctl.h> /* ioctl(2), FIONREAD */
+#include <sys/stat.h>  /* stat(2), fstat(2), S_IS* */
+#include <sys/sysmacros.h> /* makedev */
 #include <sys/time.h>  /* setitimer(2), ITIMER_REAL */
 #include <sys/types.h>
 
@@ -76,10 +95,10 @@
 
 #define MAX_SHADOW_PIPES 32
 
-/* The racing writer runs within milliseconds of the close it lost to,
- * even with every one of its syscalls stopping for proot.  Past this
- * point a shadow protects nothing, it only keeps a pipe artificially
- * alive.  */
+/* The racing writer runs within a fraction of a second of the creation
+ * of its pipe, even with every one of its syscalls stopping for proot.
+ * Past this point a shadow protects nothing, it only keeps a pipe
+ * artificially alive.  */
 #define SHADOW_MAX_AGE_MS 1000
 
 /* How often the event loop wakes up to run shadow_pipes_reap() while
@@ -87,11 +106,17 @@
  * EPIPE it would have gotten right away without proot.  */
 #define SHADOW_TIMER_MS 50
 
+/* The timer is left running while the events come one after another,
+ * unless it is going to expire in less than this many milliseconds:
+ * see shadow_pipes_start_timer().  */
+#define SHADOW_TIMER_MARGIN_MS (SHADOW_TIMER_MS / 2)
+
 /* shadow_pipes_reap() is called on every tracee event, far more often
  * than a pipe can change state.  Rate-limit the per-shadow probing to
- * one round per this many milliseconds -- comfortably below the timer
- * above, so a tick never finds itself skipped.  */
-#define SHADOW_REAP_INTERVAL_MS (SHADOW_TIMER_MS / 2)
+ * one round per this many milliseconds -- comfortably below the margin
+ * above, the shortest time between an event and the tick that follows
+ * it, so a tick never finds itself skipped.  */
+#define SHADOW_REAP_INTERVAL_MS (SHADOW_TIMER_MARGIN_MS - 5)
 
 typedef struct {
 	int fd;			/* -1 when the slot is free */
@@ -162,42 +187,25 @@ static bool writer_would_block(int fd)
 	return buffered > (capacity > PIPE_BUF ? capacity - PIPE_BUF : 0);
 }
 
-void shadow_pipe_read_end(pid_t tracee_pid, int tracee_fd)
+void shadow_new_pipe(pid_t tracee_pid, int read_fd)
 {
 	char path[64];
 	char link[32];
-	char line[128];
 	ssize_t len;
-	unsigned long flags;
-	FILE *f;
 	int shadow_fd;
 	int i;
 
 	ensure_init();
 
-	/* Check the fd is an anonymous pipe. */
-	snprintf(path, sizeof(path), "/proc/%d/fd/%d", tracee_pid, tracee_fd);
+	/* Check the fd is still an anonymous pipe: another thread may
+	 * have reused it already.  Opening it doesn't block then, unlike
+	 * opening a FIFO.  */
+	snprintf(path, sizeof(path), "/proc/%d/fd/%d", tracee_pid, read_fd);
 	len = readlink(path, link, sizeof(link) - 1);
 	if (len < 0)
 		return;
 	link[len] = '\0';
 	if (strncmp(link, "pipe:[", 6) != 0)
-		return;
-
-	/* Confirm it is the read end (flags O_RDONLY = 0 in O_ACCMODE). */
-	snprintf(path, sizeof(path), "/proc/%d/fdinfo/%d", tracee_pid, tracee_fd);
-	f = fopen(path, "r");
-	if (!f)
-		return;
-	flags = 1; /* default: not O_RDONLY */
-	while (fgets(line, sizeof(line), f)) {
-		if (strncmp(line, "flags:", 6) == 0) {
-			sscanf(line + 6, " %lo", &flags);
-			break;
-		}
-	}
-	fclose(f);
-	if ((flags & O_ACCMODE) != O_RDONLY)
 		return;
 
 	/* Find a free slot. */
@@ -208,10 +216,8 @@ void shadow_pipe_read_end(pid_t tracee_pid, int tracee_fd)
 	if (i == MAX_SHADOW_PIPES)
 		return; /* No room; skip silently. */
 
-	/* Open shadow reference before the tracee's close() executes.
-	 * We do NOT set O_NONBLOCK: we never read from this fd, we just
+	/* We do NOT set O_NONBLOCK: we never read from this fd, we just
 	 * hold it open so the pipe's read-end reference count stays > 0.  */
-	snprintf(path, sizeof(path), "/proc/%d/fd/%d", tracee_pid, tracee_fd);
 	shadow_fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (shadow_fd < 0)
 		return;
@@ -220,6 +226,52 @@ void shadow_pipe_read_end(pid_t tracee_pid, int tracee_fd)
 	if (clock_gettime(CLOCK_MONOTONIC, &shadows[i].birth) < 0)
 		bzero(&shadows[i].birth, sizeof(shadows[i].birth));
 	shadows_held++;
+}
+
+/**
+ * Tell whether the kernel never waits for someone else when it reads
+ * from or writes to this @file with the lock of a pipe held.  When both
+ * ends are pipes, it waits without their locks.
+ */
+static bool is_always_ready(const struct stat *file)
+{
+	return S_ISREG(file->st_mode)
+	    || S_ISBLK(file->st_mode)
+	    || S_ISFIFO(file->st_mode)
+	    || (S_ISCHR(file->st_mode) && file->st_rdev == makedev(1, 3)); /* /dev/null */
+}
+
+void shadow_pipe_spliced(pid_t tracee_pid, int pipe_fd, int other_fd)
+{
+	char path[64];
+	struct stat shadow;
+	struct stat other;
+	struct stat spliced;
+	int i;
+
+	if (shadows_held == 0)
+		return;
+
+	snprintf(path, sizeof(path), "/proc/%d/fd/%d", tracee_pid, pipe_fd);
+	if (stat(path, &spliced) < 0 || !S_ISFIFO(spliced.st_mode))
+		return;
+
+	/* PRoot can't be stuck if the other end is always ready, and
+	 * the shadow is still useful then: a reader that moves a few
+	 * bytes to /dev/null with splice(2), then exits, is as likely
+	 * to be faster than the writer as any other.  When in doubt,
+	 * losing the race is better than being stuck.  */
+	snprintf(path, sizeof(path), "/proc/%d/fd/%d", tracee_pid, other_fd);
+	if (stat(path, &other) == 0 && is_always_ready(&other))
+		return;
+
+	for (i = 0; i < MAX_SHADOW_PIPES; i++) {
+		if (shadows[i].fd < 0 || fstat(shadows[i].fd, &shadow) < 0)
+			continue;
+
+		if (shadow.st_dev == spliced.st_dev && shadow.st_ino == spliced.st_ino)
+			release_shadow(i);
+	}
 }
 
 void shadow_pipes_reap(void)
@@ -273,20 +325,60 @@ bool shadow_pipes_held(void)
 	return shadows_held > 0;
 }
 
-void shadow_pipes_set_timer(bool enabled)
+/* Whether the timer is running, and when it was started.  */
+static bool timer_running = false;
+static struct timespec timer_start;
+
+/**
+ * Make the timer expire in @delay_ms milliseconds, or stop it if this
+ * is 0.
+ */
+static void set_timer(int delay_ms)
 {
-	static bool armed = false;
 	struct itimerval timer;
 
-	if (!enabled && !armed)
-		return;
-
 	bzero(&timer, sizeof(timer));
-	if (enabled)
-		timer.it_value.tv_usec = SHADOW_TIMER_MS * 1000;
+	timer.it_value.tv_usec = delay_ms * 1000;
 
 	if (setitimer(ITIMER_REAL, &timer, NULL) < 0)
 		return;
 
-	armed = enabled;
+	timer_running = (delay_ms != 0);
+}
+
+/**
+ * Tell whether the timer is running and still has more than
+ * SHADOW_TIMER_MARGIN_MS to go.
+ */
+static bool is_timer_far_from_expiry(void)
+{
+	return timer_running
+	    && elapsed_ms(&timer_start) < SHADOW_TIMER_MS - SHADOW_TIMER_MARGIN_MS;
+}
+
+void shadow_pipes_start_timer(bool is_needed)
+{
+	if (!is_needed && !shadow_pipes_held()) {
+		shadow_pipes_stop_timer();
+		return;
+	}
+
+	if (is_timer_far_from_expiry())
+		return;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &timer_start) < 0)
+		bzero(&timer_start, sizeof(timer_start));
+	set_timer(SHADOW_TIMER_MS);
+}
+
+void shadow_pipes_defer_timer(void)
+{
+	if (timer_running && !is_timer_far_from_expiry())
+		set_timer(0);
+}
+
+void shadow_pipes_stop_timer(void)
+{
+	if (timer_running)
+		set_timer(0);
 }

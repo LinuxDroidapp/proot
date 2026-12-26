@@ -45,11 +45,13 @@ OBJECTS += \
 	syscall/chain.o		\
 	syscall/enter.o		\
 	syscall/exit.o		\
+	syscall/early_exit.o	\
 	syscall/sysnum.o	\
 	syscall/socket.o	\
 	syscall/heap.o		\
 	syscall/rlimit.o	\
 	syscall/pipe_shadow.o	\
+	syscall/netlink_fds.o	\
 	tracee/tracee.o		\
 	tracee/mem.o		\
 	tracee/reg.o		\
@@ -63,7 +65,6 @@ OBJECTS += \
 	extension/ashmem_memfd/ashmem_memfd.o \
 	extension/kompat/kompat.o \
 	extension/fake_id0/chown.o \
-	extension/fake_id0/chroot.o \
 	extension/fake_id0/getsockopt.o \
 	extension/fake_id0/sendmsg.o \
 	extension/fake_id0/socket.o \

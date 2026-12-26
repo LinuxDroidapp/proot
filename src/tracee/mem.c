@@ -114,7 +114,7 @@ static int ptrace_pokedata_or_via_stub(Tracee *tracee, word_t addr, word_t word)
 			VERBOSE(tracee, 1, "Detected broken PTRACE_POKEDATA - enabling workaround");
 		}
 	}
-	if (pokedata_workaround_needed && tracee->is_aarch32) {
+	if (pokedata_workaround_needed && is_32on64_mode(tracee)) {
 		note(tracee, ERROR, INTERNAL, "POKEDATA workaround is not supported on AArch32");
 		status = -1;
 		errno = EIO;
@@ -151,7 +151,9 @@ static int ptrace_pokedata_or_via_stub(Tracee *tracee, word_t addr, word_t word)
 		do
 		{
 			ptrace(PTRACE_CONT, tracee->pid, 0, 0);
-			waitpid(tracee->pid, &wstatus, 0);
+			// The timer of the event loop may expire meanwhile
+			while (waitpid(tracee->pid, &wstatus, 0) < 0 && errno == EINTR)
+				;
 			// For SIGSTOP, we kill tracee after handling POKEDATA
 			if (WIFSTOPPED(wstatus) && WSTOPSIG(wstatus) == SIGSTOP)
 			{

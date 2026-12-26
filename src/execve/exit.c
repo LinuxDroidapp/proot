@@ -27,7 +27,7 @@
 #include <string.h>     /* strlen(3), strerror(3), */
 #include <strings.h>    /* bzero(3), */
 #include <signal.h>     /* kill(2), SIG*, */
-#include <unistd.h>     /* write(2), */
+#include <unistd.h>     /* read(2), write(2), getpid(2), */
 #include <errno.h>      /* E*, */
 
 #include "execve/execve.h"
@@ -37,6 +37,7 @@
 #include "tracee/abi.h"
 #include "tracee/mem.h"
 #include "syscall/sysnum.h"
+#include "syscall/netlink_fds.h"
 #include "execve/auxv.h"
 #include "path/binding.h"
 #include "path/temp.h"
@@ -83,6 +84,24 @@ end:
 }
 
 /**
+ * Remove the binding made by bind_proc_pid_auxv() for the program that
+ * @tracee executed before, if any.
+ */
+static void unbind_proc_pid_auxv(const Tracee *tracee)
+{
+	const char *guest_path;
+	Binding *binding;
+
+	guest_path = talloc_asprintf(tracee->ctx, "/proc/%d/auxv", tracee->pid);
+	if (guest_path == NULL)
+		return;
+
+	binding = get_binding(tracee, GUEST, guest_path);
+	if (binding != NULL && compare_paths(binding->guest.path, guest_path) == PATHS_ARE_EQUAL)
+		free_binding(tracee, binding);
+}
+
+/**
  * Bind content of @vectors over /proc/{@ptracee->pid}/auxv.  This
  * function returns -1 if an error occurred, otherwise 0.
  */
@@ -109,14 +128,6 @@ static int bind_proc_pid_auxv(const Tracee *ptracee)
 	if (guest_path == NULL)
 		return -1;
 
-	/* Remove binding to this path, if any.  It contains ELF
-	 * auxiliary vectors of the previous execve(2).  */
-	binding = get_binding(ptracee, GUEST, guest_path);
-	if (binding != NULL && compare_paths(binding->guest.path, guest_path) == PATHS_ARE_EQUAL) {
-		remove_binding_from_all_lists(ptracee, binding);
-		TALLOC_FREE(binding);
-	}
-
 	host_path = create_temp_file(ptracee->ctx, "auxv");
 	if (host_path == NULL)
 		return -1;
@@ -125,7 +136,8 @@ static int bind_proc_pid_auxv(const Tracee *ptracee)
 	if (status < 0)
 		return -1;
 
-	/* Note: this binding will be removed once ptracee gets freed.  */
+	/* Note: this binding will be removed once ptracee gets freed,
+	 * or executes another program.  */
 	binding = insort_binding3(ptracee, ptracee->life_context, host_path, guest_path);
 	if (binding == NULL)
 		return -1;
@@ -135,6 +147,39 @@ static int bind_proc_pid_auxv(const Tracee *ptracee)
 	talloc_reparent(ptracee->ctx, binding, host_path);
 
 	return 0;
+}
+
+/**
+ * Get the PID that the programs started by the loader have to declare
+ * as their ptracer, 0 if none.
+ *
+ * With its "ptrace_scope" set to 1, the Yama security module lets only
+ * the ancestors of a process access its memory.  A debugger attached to
+ * a running program isn't one of them: PRoot emulates its ptrace(2)
+ * requests, but the kernel refuses "/proc/<PID>/mem" to it, which is all
+ * recent versions of GDB use.  The declared ptracer and its descendants
+ * are allowed too, that is PRoot and the processes it already gives
+ * ptrace(2) access to each other, nothing more.
+ */
+static pid_t get_declared_ptracer(void)
+{
+	static pid_t ptracer = -1;
+	char scope = '\0';
+	int fd;
+
+	if (ptracer != -1)
+		return ptracer;
+
+	/* This file doesn't exist without Yama, as on Android.  */
+	fd = open("/proc/sys/kernel/yama/ptrace_scope", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		if (read(fd, &scope, 1) != 1)
+			scope = '\0';
+		(void) close(fd);
+	}
+
+	ptracer = (scope == '1' ? getpid() : 0);
+	return ptracer;
 }
 
 /**
@@ -322,6 +367,17 @@ static int transfer_load_script(Tracee *tracee)
 	statement->start.at_phdr  = ELF_FIELD(tracee->load_info->elf_header, phoff)
 				  + tracee->load_info->mappings[0].addr;
 	statement->start.at_execfn = string3_address;
+	statement->start.ptracer = get_declared_ptracer();
+
+	/* Remember these values for create_auxv_file().  As natively,
+	 * there's no base address without an ELF interpreter.  */
+	tracee->program_auxv.word_size = sizeof_word(tracee);
+	tracee->program_auxv.phdr  = statement->start.at_phdr;
+	tracee->program_auxv.phent = statement->start.at_phent;
+	tracee->program_auxv.phnum = statement->start.at_phnum;
+	tracee->program_auxv.entry = statement->start.at_entry;
+	tracee->program_auxv.base  = (tracee->load_info->interp == NULL ? 0
+				: tracee->load_info->interp->mappings[0].addr);
 
 	cursor += LOAD_STATEMENT_SIZE(*statement, start);
 
@@ -415,7 +471,20 @@ void translate_execve_exit(Tracee *tracee)
 
 	tracee->auxv_fd = -1;
 
+#ifdef ARCH_ARM64
+	/* The syscalls of the new program follow its ABI from now on.
+	 * The registers tell the mode the process actually runs in,
+	 * the one of the loader or of the runner, which matches the
+	 * program, or the former one if execve(2) failed.  */
+	tracee->is_aarch32 = is_aarch32_regs(tracee, CURRENT);
+#endif
+
 	if (tracee->skip_proot_loader) {
+		if ((int) peek_reg(tracee, CURRENT, SYSARG_RESULT) >= 0) {
+			unbind_proc_pid_auxv(tracee);
+			tracee->program_auxv.word_size = 0;
+		}
+
 		tracee->restore_original_regs = false;
 		tracee->seen_execve = true;
 		return;
@@ -474,10 +543,6 @@ void translate_execve_exit(Tracee *tracee)
 		return;
 	}
 
-#ifdef ARCH_ARM64
-	tracee->is_aarch32 = IS_CLASS32(tracee->load_info->elf_header);
-#endif
-
 	syscall_result = peek_reg(tracee, CURRENT, SYSARG_RESULT);
 	if ((int) syscall_result < 0)
 		return;
@@ -485,6 +550,13 @@ void translate_execve_exit(Tracee *tracee)
 	/* The guest program is now running; PR_SET_NO_NEW_PRIVS calls from
 	 * here on belong to the guest, not to PRoot's own pre-execve setup. */
 	tracee->seen_execve = true;
+
+	/* Its descriptors opened with O_CLOEXEC were closed without
+	 * close(2), see remember_fd_path().  */
+	forget_fd_path(tracee->pid, -1);
+	unshare_netlink_fds_after_execve(tracee);
+
+	unbind_proc_pid_auxv(tracee);
 
 	/* Execve happened; commit the new "/proc/self/exe".  */
 	if (tracee->new_exe != NULL) {

@@ -148,7 +148,7 @@
 
     #undef  REG
     #define REG(tracee, version, index)					\
-	(*(word_t*) (tracee->is_aarch32									\
+	(*(word_t*) (is_aarch32_regs(tracee, version)					\
 		? (((uint8_t *) &tracee->_regs[version]) + reg_offset_armeabi[index]) \
 		: (((uint8_t *) &tracee->_regs[version]) + reg_offset[index])))
 
@@ -205,7 +205,14 @@ word_t peek_reg(const Tracee *tracee, RegVersion version, Reg reg)
 
 	/* Use only the 32 least significant bits (LSB) when running
 	 * 32-bit processes on a 64-bit kernel.  */
+#if defined(ARCH_ARM64)
+	/* The registers of an AArch32 bank are 32-bit wide: the upper
+	 * half of this word is the next register.  The banks of a
+	 * tracee may differ while execve(2) changes its mode.  */
+	if (is_aarch32_regs(tracee, version))
+#else
 	if (is_32on64_mode(tracee))
+#endif
 		result &= 0xFFFFFFFF;
 
 	return result;
@@ -285,12 +292,32 @@ int fetch_regs(Tracee *tracee)
 	if (status < 0)
 		return status;
 
+#if defined(ARCH_ARM64)
+	/* The kernel reports the registers of an AArch32 process in
+	 * the shorter ARM EABI layout, mark them so, see
+	 * is_aarch32_regs().  This is the layout of the process right
+	 * now, even at the exit stage of the execve(2) which changed
+	 * it, unlike the ABI (see get_abi()).  */
+	if (regs.iov_len < sizeof(tracee->_regs[CURRENT]))
+		tracee->_regs[CURRENT].pstate = PSR_MODE32_BIT;
+#endif
+
 	return 0;
 }
 
 int push_specific_regs(Tracee *tracee, bool including_sysnum)
 {
 	int status;
+
+#if defined(ARCH_ARM_EABI)
+	/* The number the kernel has in mind may not be the one in the
+	 * registers, even if PRoot didn't change this latter.  */
+	if (including_sysnum && tracee->has_stale_sysnum) {
+		tracee->has_stale_sysnum = false;
+		(void) ptrace(PTRACE_SET_SYSCALL, tracee->pid, 0,
+			REG(tracee, CURRENT, SYSARG_NUM));
+	}
+#endif
 
 	if (tracee->_regs_were_changed
 			|| (tracee->restore_original_regs && tracee->restore_original_regs_after_seccomp_event)) {
@@ -404,6 +431,12 @@ void restore_child_regs_after_seccomp(Tracee *child)
 		return;
 	}
 
+	/* It has its own values in these registers if it wasn't stopped
+	 * before it ran, see hold_child().  */
+	if (peek_reg(child, CURRENT, INSTR_POINTER)
+	    != peek_reg(child, ORIGINAL_SECCOMP_REWRITE, INSTR_POINTER))
+		return;
+
 	for (reg = SYSARG_NUM; reg <= SYSARG_6; reg++) {
 		/* On ARM, SYSARG_1 is also the result register.  */
 		if (reg_offset[reg] != reg_offset[SYSARG_RESULT])
@@ -415,6 +448,60 @@ void restore_child_regs_after_seccomp(Tracee *child)
 			child->vpid);
 }
 
+#if defined(ARCH_X86_64) || defined(ARCH_ARM64)
+/**
+ * Make the host kernel skip the syscall @tracee is entering, which must
+ * be stopped by seccomp.  This function returns -errno if the kernel
+ * can't do that, 0 otherwise: push_regs_of_skipped_syscall() has to be
+ * called then, before @tracee is restarted.
+ */
+int skip_syscall(Tracee *tracee UNUSED)
+{
+#if defined(ARCH_ARM64)
+	/* This isn't a register for the kernel, and it can't be changed
+	 * on the oldest ones.  */
+	int sysnum = (int) SYSCALL_AVOIDER;
+	struct iovec regs = { .iov_base = &sysnum, .iov_len = sizeof(sysnum) };
+
+	if (ptrace(PTRACE_SETREGSET, tracee->pid, NT_ARM_SYSTEM_CALL, &regs) < 0)
+		return -errno;
+#endif
+	return 0;
+}
+
+/**
+ * Give @tracee the registers it has to return to user-space with, once
+ * skip_syscall() succeeded: the result is the CURRENT one, and the other
+ * registers PRoot may have changed get back the value they had when
+ * @tracee made this syscall.  That includes the syscall number, when
+ * the register it was in is visible from user-space: compilers assume
+ * it is preserved.  This function returns -errno if an error occurred,
+ * 0 otherwise.
+ */
+int push_regs_of_skipped_syscall(Tracee *tracee)
+{
+	Reg reg;
+
+	for (reg = SYSARG_NUM; reg <= SYSARG_6; reg++) {
+		/* On AArch64, SYSARG_1 is also the result register.  */
+		if (reg_offset[reg] != reg_offset[SYSARG_RESULT])
+			poke_reg(tracee, reg, peek_reg(tracee, ORIGINAL, reg));
+	}
+	poke_reg(tracee, STACK_POINTER, peek_reg(tracee, ORIGINAL, STACK_POINTER));
+
+	print_current_regs(tracee, 4, "early sysexit end");
+
+#if defined(ARCH_X86_64)
+	/* User-space doesn't see "orig_rax", but the kernel looks for
+	 * the number of the syscall there.  */
+	poke_reg(tracee, SYSARG_NUM, SYSCALL_AVOIDER);
+#endif
+
+	tracee->restore_original_regs = false;
+	return push_specific_regs(tracee, false);
+}
+#endif
+
 word_t get_systrap_size(Tracee *tracee) {
 #if defined(ARCH_ARM_EABI)
 	/* On ARM thumb mode systrap size is 2 */
@@ -423,7 +510,7 @@ word_t get_systrap_size(Tracee *tracee) {
 	}
 #elif defined(ARCH_ARM64)
 	/* Same for AArch32, but we don't have nice macros */
-	if (tracee->is_aarch32 && (((unsigned char *) &tracee->_regs[CURRENT])[0x40] & 0x20) != 0) {
+	if (is_32on64_mode(tracee) && (((unsigned char *) &tracee->_regs[CURRENT])[0x40] & 0x20) != 0) {
 		return 2;
 	}
 #else

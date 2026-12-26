@@ -23,6 +23,7 @@
 #include <sched.h>      /* CLONE_*,  */
 #include <sys/types.h>  /* pid_t, size_t, */
 #include <stdio.h>      /* fopen(3), fgets(3), sscanf(3), */
+#include <stdarg.h>     /* va_*, */
 #include <unistd.h>     /* getpid(2), */
 #include <stdlib.h>     /* NULL, */
 #include <assert.h>     /* assert(3), */
@@ -33,14 +34,19 @@
 #include <signal.h>     /* kill(2), SIGKILL, */
 #include <sys/ptrace.h> /* ptrace(2), PTRACE_*, */
 #include <sys/wait.h>   /* waitid(2), */
+#include <sys/uio.h>    /* process_vm_readv(2), struct iovec, */
+#include <sys/syscall.h> /* SYS_tgkill, */
 #include <errno.h>      /* E*, */
+#include <time.h>       /* clock_gettime(2), */
 #include <inttypes.h>   /* PRI*, */
 
+#include "build.h"         /* HAVE_PROCESS_VM, */
 #include "tracee/tracee.h"
 #include "tracee/reg.h"
 #include "tracee/mem.h"
 #include "path/binding.h"
 #include "syscall/sysnum.h"
+#include "syscall/netlink_fds.h"
 #include "tracee/event.h"
 #include "ptrace/ptrace.h"
 #include "ptrace/wait.h"
@@ -49,8 +55,29 @@
 
 #include "compat.h"
 
+#ifndef __W_STOPCODE
+	#define __W_STOPCODE(sig) ((sig) << 8 | 0x7f)
+#endif
+
 static Tracees tracees;
 
+/* Serial number of the latest fork-like syscall, among all tracees.  */
+static uint64_t last_fork_serial;
+
+/* Number of fork-like syscalls whose child will never be known, most
+ * often because the tracee which made it ended before its event was
+ * handled, minus the children that were killed because of that.  See
+ * kill_lost_children().  */
+static size_t nb_lost_forks;
+
+/* Minimal time between two checks of give_up_killed_creators().  It is
+ * called again after SHADOW_TIMER_MARGIN_MS at least when no event
+ * comes, so this has to be shorter.  */
+#define KILLED_CREATORS_INTERVAL_MS 20
+
+/* Number of tracees whose first stop is awaited, see
+ * await_first_stop().  */
+static size_t nb_awaited_stops;
 
 /**
  * Remove @zombie from its parent's list of zombies.  Note: this is a
@@ -93,6 +120,14 @@ static int remove_tracee(Tracee *tracee)
 
 	LIST_REMOVE(tracee, link);
 
+	/* It may leave a child that PRoot will never hear of from
+	 * anybody else.  */
+	if (tracee->is_forking || tracee->pending_child)
+		nb_lost_forks++;
+
+	if (tracee->is_first_stop_awaited)
+		end_first_stop_wait(tracee);
+
 	/* Clean objects that are linked to this tracee's life
 	 * span.  */
 	talloc_report_depth_cb(tracee->life_context, 0, 100, clean_life_span_object, tracee);
@@ -106,16 +141,32 @@ static int remove_tracee(Tracee *tracee)
 
 		/* Its tracees are now free.  */
 		if (relative->as_ptracee.ptracer == tracee) {
-			/* Release the pending event, if any.  */
 			relative->as_ptracee.ptracer = NULL;
 
-			if (relative->as_ptracee.event4.proot.pending) {
-				event = handle_tracee_event(relative,
-							relative->as_ptracee.event4.proot.value);
-				(void) restart_tracee(relative, event);
+			/* Unless they must not survive their tracer: a
+			 * nested PRoot asks for this, as its tracees
+			 * would run outside of its guest otherwise.  What
+			 * they were about to do must not happen either.  */
+			if ((relative->as_ptracee.options & PTRACE_O_EXITKILL) != 0) {
+				(void) kill(relative->pid, SIGKILL);
+				relative->as_ptracee.event4.proot.pending = false;
 			}
-			else if (relative->as_ptracee.event4.ptracer.pending) {
+
+			/* Release the ones that are kept stopped, whether
+			 * their tracer knew about it or not.  If PRoot has
+			 * handled their event already, it has decided how
+			 * to restart them.  This matters for the ones that
+			 * were killed too: SIGKILL has no effect on a
+			 * process that is stopped because it is exiting.
+			 * A new process is stopped until PRoot knows its
+			 * parent though, see hold_child().  */
+			if (!relative->running
+			    && relative->sigstop != SIGSTOP_PENDING
+			    && (relative->as_ptracee.event4.proot.pending
+				|| relative->restart_how != 0)) {
 				event = relative->as_ptracee.event4.proot.value;
+				if (relative->as_ptracee.event4.proot.pending)
+					event = handle_tracee_event(relative, event);
 				(void) restart_tracee(relative, event);
 			}
 
@@ -158,17 +209,11 @@ static int remove_tracee(Tracee *tracee)
 
 	detach_from_ptracer(tracee);
 
-	/* Wake its ptracer if there's nothing else to wait for.  */
-	if (PTRACER.nb_ptracees == 0 && PTRACER.wait_pid != 0) {
-		/* Update the return value of ptracer's wait(2).  */
-		poke_reg(ptracer, SYSARG_RESULT, -ECHILD);
-
-		/* Don't forget to write its register cache back.  */
-		(void) push_regs(ptracer);
-
-		PTRACER.wait_pid = 0;
-		(void) restart_tracee(ptracer, 0);
-	}
+	/* Wake its ptracer if there's nothing else to wait for: the
+	 * kernel reports the error once it waits again.  */
+	if (PTRACER.wait_pid == tracee->pid
+	    || (PTRACER.wait_pid == -1 && PTRACER.nb_ptracees == 0))
+		interrupt_wait(ptracer);
 
 	return 0;
 }
@@ -194,11 +239,12 @@ Tracee *new_dummy_tracee(TALLOC_CTX *context)
 		goto no_mem;
 
 	/* By default new tracees have an empty file-system
-	 * name-space and heap.  */
+	 * name-space, heap and table of netlink sockets.  */
 	tracee->fs = talloc_zero(tracee, FileSystemNameSpace);
 	tracee->heap = talloc_zero(tracee, Heap);
+	tracee->netlink_fds = new_netlink_fds(tracee);
 	tracee->auxv_fd = -1;
-	if (tracee->fs == NULL || tracee->heap == NULL)
+	if (tracee->fs == NULL || tracee->heap == NULL || tracee->netlink_fds == NULL)
 		goto no_mem;
 
 	return tracee;
@@ -345,6 +391,15 @@ Tracee *get_tracee(const Tracee *current_tracee, pid_t pid, bool create)
 }
 
 /**
+ * Return the first of all the tracees, LIST_NEXT(tracee, link) is the
+ * one after @tracee, or NULL if there's none.
+ */
+Tracee *get_first_tracee(void)
+{
+	return LIST_FIRST(&tracees);
+}
+
+/**
  * Mark tracee as terminated and optionally take action.
  */
 void terminate_tracee(Tracee *tracee)
@@ -442,18 +497,95 @@ Tracee *get_execve_tracee(Tracee *leader)
 }
 
 /**
+ * Read a field of /proc/@pid/status, according to the given scanf(3)
+ * @format: "State: %c" for instance.  This function returns false if
+ * this field can't be read.
+ */
+bool read_proc_status_field(pid_t pid, const char *format, ...)
+{
+	char path[64];
+	char line[128];
+	bool found = false;
+	va_list args;
+	FILE *file;
+
+	snprintf(path, sizeof(path), "/proc/%d/status", pid);
+	file = fopen(path, "r");
+	if (file == NULL)
+		return false;
+
+	while (!found && fgets(line, sizeof(line), file) != NULL) {
+		va_start(args, format);
+		found = (vsscanf(line, format, args) == 1);
+		va_end(args);
+	}
+	fclose(file);
+
+	return found;
+}
+
+/**
+ * Tell whether the process @pid is dead, even if its parent hasn't
+ * waited for it yet.
+ */
+static bool is_dead(pid_t pid)
+{
+#if defined(HAVE_PROCESS_VM)
+	struct iovec remote;
+	struct iovec local;
+	char byte;
+#endif
+	char state;
+
+	if (read_proc_status_field(pid, "State: %c", &state))
+		return (state == 'Z' || state == 'X' || state == 'x');
+
+	/* Either this process doesn't exist anymore, or there's no /proc,
+	 * or this process is hidden there.  Android mounts /proc with
+	 * "hidepid=2", which hides the processes PRoot isn't allowed to
+	 * trace: those that aren't dumpable and, before Linux 4.10, all
+	 * the zombies.  */
+#if defined(HAVE_PROCESS_VM)
+	/* The memory of a zombie is released already, so the kernel
+	 * answers as if there were no such process.  It complains about
+	 * the permissions or about the address if the process is alive;
+	 * there's nothing to read at this address, usually.  */
+	local.iov_base  = &byte;
+	local.iov_len   = sizeof(byte);
+	remote.iov_base = NULL;
+	remote.iov_len  = sizeof(byte);
+
+	if (process_vm_readv(pid, &local, 1, &remote, 1, 0) < 0 && errno == ESRCH)
+		return true;
+#endif
+
+	/* This syscall may be missing.  A zombie can't be told from a
+	 * living process then.  */
+	return (kill(pid, 0) < 0 && errno == ESRCH);
+}
+
+/**
  * Tell whether PRoot is still the tracer of its new child @pid.  A
  * child can be killed before PRoot gets the event of the fork-like
  * syscall which created it, then its death can be reported first.
  * PRoot isn't its tracer anymore once that's done.
+ *
+ * The kernel may say so of a child that is still alive.  This is the
+ * case of every child when PRoot runs inside another PRoot: their
+ * tracer is the outer one actually, which emulates ptrace(2) and
+ * wait4(2) for the nested one, but not waitid(2).  This is also the
+ * case of threads before Linux 4.7, where waitid(2) refuses __WALL.
+ * Hence only a dead child is given up: nobody would ever restart one
+ * that is alive, whereas an entry that is never freed is almost
+ * harmless.
  */
 static bool is_still_traced(pid_t pid)
 {
 	siginfo_t info;
 	int status;
 
-	status = waitid(P_PID, pid, &info, WEXITED | WSTOPPED | WNOHANG | WNOWAIT | __WALL);
-	return (status == 0 || errno != ECHILD);
+	status = waitid(P_PID, pid, &info, WEXITED | WSTOPPED | WNOHANG | WNOWAIT);
+	return (status == 0 || errno != ECHILD || !is_dead(pid));
 }
 
 static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid);
@@ -462,7 +594,7 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid);
  * Read the Tgid, PPid and TracerPid fields of /proc/@pid/status.  This
  * function returns -1 if they can't all be read, otherwise 0.
  */
-static int read_proc_status_ids(pid_t pid, pid_t *tgid, pid_t *ppid, pid_t *tracer)
+int read_proc_status_ids(pid_t pid, pid_t *tgid, pid_t *ppid, pid_t *tracer)
 {
 	char path[64];
 	char line[128];
@@ -550,6 +682,11 @@ static bool is_pending_child_of(const Tracee *parent, Tracee *child)
 	if (!related)
 		return false;
 
+	/* It has a stack of its own already if it wasn't stopped before
+	 * it ran, see hold_child().  */
+	if (child->held_event != __W_STOPCODE(SIGSTOP))
+		return true;
+
 	/* That still can't tell apart the threads of a process forking
 	 * at the same time, but their children can: the stack a new
 	 * child starts with, untouched until its first stop, is the one
@@ -561,6 +698,15 @@ static bool is_pending_child_of(const Tracee *parent, Tracee *child)
 		return false;
 
 	return (peek_reg(child, CURRENT, STACK_POINTER) == parent->pending_child_sp);
+}
+
+/**
+ * Tell whether @child is stopped until PRoot knows its parent (see
+ * SIGSTOP_PENDING).
+ */
+static bool is_held(const Tracee *child)
+{
+	return (child->exe == NULL && child->sigstop == SIGSTOP_PENDING && !child->terminated);
 }
 
 /**
@@ -586,7 +732,7 @@ void adopt_held_children(void)
 		return;
 
 	LIST_FOREACH(child, &tracees, link) {
-		if (child->exe != NULL || child->sigstop != SIGSTOP_PENDING || child->terminated)
+		if (!is_held(child))
 			continue;
 
 		LIST_FOREACH(parent, &tracees, link) {
@@ -602,6 +748,237 @@ void adopt_held_children(void)
 			break;
 		}
 	}
+}
+
+/**
+ * Remember that @tracee is entering a fork-like syscall.
+ */
+void start_forking(Tracee *tracee)
+{
+	tracee->is_forking = true;
+	tracee->fork_serial = ++last_fork_serial;
+}
+
+/**
+ * Keep the new @child stopped until PRoot knows its parent.  Its first
+ * @event is handled at that time only, see attach_child(): PRoot can't
+ * do anything right as long as it doesn't know what @child inherits.
+ *
+ * Most often this event is the SIGSTOP the kernel sends to any new
+ * tracee, but SIGCONT cancels it.  The first event is then either this
+ * very SIGCONT or, if @child blocks it or if another thread handles it,
+ * the one of its first syscall that is filtered by PRoot.
+ */
+void hold_child(Tracee *child, int event)
+{
+	child->sigstop = SIGSTOP_PENDING;
+	child->held_event = event;
+	child->fork_serial = last_fork_serial;
+}
+
+/**
+ * Send SIGSTOP to @child unless it is stopped already, even if PRoot
+ * wasn't told about it so far.  This has no effect if the first one is
+ * still pending.  If @child is stopped by the first one in the meantime,
+ * it will stop once more: PRoot ignores the SIGSTOPs it has sent.  This
+ * function returns false if @child doesn't exist anymore, otherwise
+ * true.
+ */
+static bool stop_child(const Tracee *child)
+{
+	siginfo_t info;
+
+	if (ptrace(PTRACE_GETSIGINFO, child->pid, NULL, &info) == 0 || errno != ESRCH)
+		return true;
+
+	return (syscall(SYS_tkill, child->pid, SIGSTOP) == 0 || errno != ESRCH);
+}
+
+/**
+ * Ensure that @child, whose parent is known but which has reported
+ * nothing yet, stops.  Without the seccomp acceleration, the syscalls of
+ * a new tracee are traced only once PRoot has restarted it, and SIGCONT
+ * may have cancelled the SIGSTOP sent by the kernel, see hold_child().
+ */
+static void await_first_stop(Tracee *child)
+{
+	(void) stop_child(child);
+
+	child->is_first_stop_awaited = true;
+	nb_awaited_stops++;
+}
+
+/**
+ * Don't wait for the first stop of @child anymore.
+ */
+void end_first_stop_wait(Tracee *child)
+{
+	child->is_first_stop_awaited = false;
+	nb_awaited_stops--;
+}
+
+/**
+ * Stop again the new children that didn't stop so far, since another
+ * SIGCONT may have cancelled the latest SIGSTOP.  This function returns
+ * true if it has to be called again, even if no event comes in the
+ * meantime.
+ */
+bool stop_awaited_children(void)
+{
+	Tracee *child;
+
+	if (nb_awaited_stops == 0)
+		return false;
+
+	LIST_FOREACH(child, &tracees, link) {
+		/* This child may have died before PRoot knew its parent,
+		 * see is_still_traced().  Its PID mustn't be used once it
+		 * is free: the next process that is given this PID isn't
+		 * necessarily a tracee.  */
+		if (child->is_first_stop_awaited && !stop_child(child))
+			end_first_stop_wait(child);
+	}
+
+	return (nb_awaited_stops != 0);
+}
+
+/**
+ * Tell whether PRoot may still learn that some tracee is the one which
+ * created @child, a child that is stopped until then.  This tracee was
+ * creating it already when @child was stopped, so the syscalls that
+ * started later don't matter: whatever the other tracees do, the answer
+ * is known as soon as the syscalls of that time are over.
+ */
+static bool may_have_creator(const Tracee *child)
+{
+	Tracee *parent;
+
+	LIST_FOREACH(parent, &tracees, link) {
+		if ((parent->is_forking || parent->pending_child)
+		    && parent->fork_serial <= child->fork_serial)
+			return true;
+	}
+
+	return false;
+}
+
+/**
+ * Tell whether SIGKILL was sent to the thread @pid, which didn't handle
+ * it yet.
+ */
+static bool is_being_killed(pid_t pid)
+{
+	unsigned long long signals;
+
+	return (read_proc_status_field(pid, "SigPnd: %llx", &signals)
+		&& (signals & (1ULL << (SIGKILL - 1))) != 0);
+}
+
+/**
+ * Consider that the tracees which were killed in a fork-like syscall are
+ * dead already, as regards their new child.  This is needed only before
+ * Linux 3.3, where SIGKILL doesn't interrupt vfork(2): such a tracee
+ * doesn't report its child, as explained below, but it doesn't end
+ * before this child does.  PRoot keeps this child stopped, so it gets no
+ * event from any of them.
+ *
+ * This function returns true if it has to be called again, even if no
+ * event comes in the meantime.
+ */
+bool give_up_killed_creators(void)
+{
+	static struct timespec last_check;
+	struct timespec now;
+	Tracee *tracee;
+
+	LIST_FOREACH(tracee, &tracees, link) {
+		if (is_held(tracee) && !tracee->running)
+			break;
+	}
+	if (tracee == NULL)
+		return false;
+
+	/* Almost always, the event of the creator is about to come.  */
+	if (   clock_gettime(CLOCK_MONOTONIC, &now) == 0
+	    && (now.tv_sec - last_check.tv_sec) * 1000
+	     + (now.tv_nsec - last_check.tv_nsec) / 1000000 < KILLED_CREATORS_INTERVAL_MS)
+		return true;
+	last_check = now;
+
+	LIST_FOREACH(tracee, &tracees, link) {
+		if (   (!tracee->is_forking && !tracee->pending_child)
+		    || !is_being_killed(tracee->pid))
+			continue;
+
+		tracee->is_forking = false;
+		tracee->pending_child = false;
+		nb_lost_forks++;
+	}
+
+	return true;
+}
+
+/**
+ * Kill the new children whose creator ended before it could report them.
+ *
+ * A new child is stopped until PRoot gets the event of the fork-like
+ * syscall that created it, which tells what this child inherits.  But a
+ * tracee that gets SIGKILL doesn't stop to report this event, or it
+ * leaves this stop before PRoot sees it.  This signal isn't always sent
+ * with kill(2): the kernel uses it to end the other threads of a process
+ * when one of them calls exit_group(2) or execve(2).  The child would
+ * then remain stopped forever, and PRoot would wait for it forever.
+ *
+ * Such a child hasn't made any syscall PRoot is interested in yet, and
+ * the one that created it never returned: this is the same as if its
+ * creator had been killed right before this syscall.
+ */
+void kill_lost_children(void)
+{
+	Tracee *child;
+
+	/* Almost always the case.  Otherwise, a lost fork might have
+	 * no child, or this child might not have stopped yet.  */
+	if (nb_lost_forks == 0)
+		return;
+
+	LIST_FOREACH(child, &tracees, link) {
+		if (!is_held(child) || child->running || may_have_creator(child))
+			continue;
+
+		/* Not VERBOSE(): @child hasn't inherited its verbose
+		 * level yet.  */
+		if (global_verbose_level >= 1)
+			note(NULL, INFO, INTERNAL,
+				"vpid %" PRIu64 ": killing pid %d, its creator is gone",
+				child->vpid, child->pid);
+
+		/* Not kill(2): given the TID of a thread, it would kill
+		 * the whole process.  A thread needs nothing, it ends
+		 * along with the process of its creator.  */
+		(void) syscall(SYS_tgkill, child->pid, child->pid, SIGKILL);
+
+		/* It isn't held anymore.  */
+		child->sigstop = SIGSTOP_ALLOWED;
+
+		if (--nb_lost_forks == 0)
+			return;
+	}
+}
+
+/**
+ * Tell whether the process whose tracer is @tracer, according to the
+ * kernel, is traced by PRoot.  When PRoot runs inside another PRoot,
+ * the outer one is the tracer of the nested one and of its tracees.
+ */
+static bool is_own_tracer(pid_t tracer)
+{
+	pid_t outer;
+
+	return (tracer == getpid()
+		|| (tracer != 0
+		    && read_proc_status_field(getpid(), "TracerPid: %d", &outer)
+		    && tracer == outer));
 }
 
 /**
@@ -642,16 +1019,35 @@ void resolve_pending_child(Tracee *parent)
 	 * before tracking it (and killing it on exit).  */
 	if (pid <= 0
 	    || read_proc_status_ids(pid, &tgid, &ppid, &tracer) < 0
-	    || tracer != getpid()) {
+	    || !is_own_tracer(tracer)) {
 		note(parent, WARNING, INTERNAL,
 			"vpid %" PRIu64 ": can't find the child of a fork reported without its pid",
 			parent->vpid);
 		parent->clone_stripped_newns = false;
 		parent->clone_stripped_newnet = false;
+
+		/* Don't leave this child stopped forever, wherever it
+		 * is.  This happens when @parent was just killed: its
+		 * registers can't be read anymore.  */
+		nb_lost_forks++;
 		return;
 	}
 
 	(void) attach_child(parent, parent->pending_clone_flags, pid);
+}
+
+/**
+ * Tell whether @tracee is stopped because it is exiting.  This can be
+ * the case when PRoot handles another event of this tracee: SIGKILL ends
+ * any other stop, even if PRoot was told about it already.
+ */
+static bool is_stopped_at_exit(const Tracee *tracee)
+{
+	siginfo_t info;
+	long status;
+
+	status = ptrace(PTRACE_GETSIGINFO, tracee->pid, NULL, &info);
+	return (status >= 0 && info.si_code == (SIGTRAP | PTRACE_EVENT_EXIT << 8));
 }
 
 /**
@@ -697,6 +1093,18 @@ int new_child(Tracee *parent, word_t clone_flags)
 	 * the child's own stop when @parent can't get there before the
 	 * child has run, ie. when blocked in vfork(2).  */
 	status = ptrace(PTRACE_GETEVENTMSG, parent->pid, NULL, &pid);
+
+	/* The parent was killed since it reported this event: what was
+	 * just read is its exit status, not a PID.  It still counts as
+	 * forking then, hence kill_lost_children() takes care of the
+	 * child as soon as the parent is dead.  */
+	if (is_stopped_at_exit(parent)) {
+		VERBOSE(parent, 1, "vpid %" PRIu64 ": killed before its child was known",
+			parent->vpid);
+		return 0;
+	}
+	parent->is_forking = false;
+
 	if (status < 0 || pid == 0) {
 		VERBOSE(parent, 1, "vpid %" PRIu64 ": fork event without the child's pid",
 			parent->vpid);
@@ -717,6 +1125,7 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 {
 	int ptrace_options;
 	Tracee *child;
+	int status;
 
 	child = get_tracee(parent, pid, false);
 
@@ -758,13 +1167,16 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 	    && child->fs->bindings.host == NULL
 	    && child->qemu == NULL
 	    && child->glue == NULL
-	    && child->parent == NULL
-	    && child->as_ptracee.ptracer == NULL);
+	    && child->parent == NULL);
 
 	child->verbose = parent->verbose;
 	child->seccomp = parent->seccomp;
-	child->sysexit_pending = parent->sysexit_pending;
+	/* "sysexit_pending" isn't inherited: it is about the exit of the
+	 * syscall that created this child, which only the parent has yet
+	 * to reach.  The child runs in user-space from its first stop on,
+	 * so its next stop is due to its next filtered syscall.  */
 	child->execfn_addr = parent->execfn_addr;
+	child->program_auxv = parent->program_auxv;
 	child->auxv_fd = parent->auxv_fd;
 	child->no_new_privs = parent->no_new_privs;
 	child->seen_execve = parent->seen_execve;
@@ -773,6 +1185,14 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 #endif
 #ifdef ARCH_ARM64
 	child->is_aarch32 = parent->is_aarch32;
+#endif
+#ifdef ARCH_X86_64
+	/* The ABI is told by the registers saved at the latest syscall
+	 * PRoot handled (see get_abi()).  This child has made none yet,
+	 * but it runs the same program as its parent.  Without these, the
+	 * first syscall of a 32-bit child would be looked up as a 64-bit
+	 * one, to know whether its exit stage has to be handled.  */
+	child->_regs[ORIGINAL] = parent->_regs[ORIGINAL];
 #endif
 
 	/* The child starts with a copy of the registers its parent
@@ -832,12 +1252,14 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 	child->clone = ((clone_flags & CLONE_THREAD) != 0);
 
 	/* Depending on how the new process is created, it may be
-	 * automatically traced by the parent's tracer.  */
+	 * automatically traced by the parent's tracer, unless a tracer
+	 * found its PID and attached it before PRoot knew its parent.  */
 	ptrace_options = ( clone_flags == 0			? PTRACE_O_TRACEFORK
 			: (clone_flags & 0xFF) == SIGCHLD	? PTRACE_O_TRACEFORK
 			: (clone_flags & CLONE_VFORK) != 0	? PTRACE_O_TRACEVFORK
 			: 					  PTRACE_O_TRACECLONE);
 	if (parent->as_ptracee.ptracer != NULL
+	    && child->as_ptracee.ptracer == NULL
 	    && (   (ptrace_options & parent->as_ptracee.options) != 0
 		|| (clone_flags & CLONE_PTRACE) != 0)) {
 		attach_to_ptracer(child, parent->as_ptracee.ptracer);
@@ -845,7 +1267,8 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 		/* All these flags are inheritable, no matter why this
 		 * child is being traced.  */
 		child->as_ptracee.options |= (parent->as_ptracee.options
-					      & ( PTRACE_O_TRACECLONE
+					      & ( PTRACE_O_EXITKILL
+						| PTRACE_O_TRACECLONE
 						| PTRACE_O_TRACEEXEC
 						| PTRACE_O_TRACEEXIT
 						| PTRACE_O_TRACEFORK
@@ -885,28 +1308,21 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 			return -ENOMEM;
 		talloc_set_name_const(child->fs->cwd, "$cwd");
 
+		if (parent->fs->covered_cwd != NULL) {
+			child->fs->covered_cwd = talloc_strdup(child->fs, parent->fs->covered_cwd);
+			if (child->fs->covered_cwd == NULL)
+				return -ENOMEM;
+		}
+
 		if (parent->clone_stripped_newns
 		    && parent->fs->bindings.guest != NULL) {
 			/* Caller asked for CLONE_NEWNS (which we
 			 * silently stripped).  Give the child its own
 			 * copy of the binding tree so emulated mount(2)
 			 * calls don't propagate back to the parent.  */
-			Binding *iter;
-
-			child->fs->bindings.guest = talloc_zero(child->fs, Bindings);
-			child->fs->bindings.host  = talloc_zero(child->fs, Bindings);
-			if (   child->fs->bindings.guest == NULL
-			    || child->fs->bindings.host  == NULL)
-				return -ENOMEM;
-			CIRCLEQ_INIT(child->fs->bindings.guest);
-			CIRCLEQ_INIT(child->fs->bindings.host);
-
-			for (iter = CIRCLEQ_FIRST(parent->fs->bindings.guest);
-			     iter != (void *) parent->fs->bindings.guest;
-			     iter = CIRCLEQ_NEXT(iter, link.guest))
-				(void) insort_binding3(child, child->fs,
-						       iter->host.path,
-						       iter->guest.path);
+			status = copy_bindings(child, parent->fs);
+			if (status < 0)
+				return status;
 		}
 		else {
 			/* Bindings are shared across file-system name-spaces since a
@@ -933,20 +1349,22 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 	child->fake_netns = parent->fake_netns || parent->clone_stripped_newnet;
 	parent->clone_stripped_newnet = false;
 
-	/* Open fds survive fork(2)/clone(2), so the child has to keep
-	 * recognising the netlink sockets its parent opened.  The reply
-	 * pending on either of them doesn't carry over: it belongs to
-	 * whoever sent the request.  */
-	for (int i = 0; i < parent->fake_netlink_fds_count; i++) {
-		child->fake_netlink_fds[i].fd = parent->fake_netlink_fds[i].fd;
-		child->fake_netlink_fds[i].reply = NULL;
-		child->fake_netlink_fds[i].reply_len = 0;
-		child->fake_netlink_fds[i].reply_off = 0;
-	}
-	child->fake_netlink_fds_count = parent->fake_netlink_fds_count;
-	memcpy(child->netlink_route_fds, parent->netlink_route_fds,
-	       sizeof(child->netlink_route_fds));
-	child->netlink_route_fds_count = parent->netlink_route_fds_count;
+	/* If CLONE_FILES is set, the calling process and the child
+	 * process share the same file descriptor table.  Any file
+	 * descriptor created by the calling process or by the child
+	 * process is also valid in the other process.  [...]
+	 *
+	 * If CLONE_FILES is not set, the child process inherits a
+	 * copy of all file descriptors opened in the calling process
+	 * at the time of the clone call.
+	 *
+	 * -- clone(2) man-page
+	 *
+	 * Either way, the descriptors refer to the same sockets, whose
+	 * pending replies are readable from both processes.  */
+	status = inherit_netlink_fds(child, parent, (clone_flags & CLONE_FILES) != 0);
+	if (status < 0)
+		return status;
 
 	/* The path to the executable is unshared only once the child
 	 * process does a call to execve(2).  */
@@ -962,40 +1380,93 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
 
 	inherit_extensions(child, parent, clone_flags);
 
-	/* Restart the child tracee if it was already alive but
-	 * stopped until that moment.  It isn't stopped anymore if it
-	 * was killed in the meantime: it was restarted towards its
-	 * death from its PTRACE_EVENT_EXIT stop already.  */
-	if (child->sigstop == SIGSTOP_PENDING && !child->running) {
-		bool keep_stopped = false;
+	VERBOSE(child, 1, "vpid %" PRIu64 ": pid %d", child->vpid, child->pid);
 
-		child->sigstop = SIGSTOP_ALLOWED;
-
-		/* This SIGSTOP was its first stop.  */
-		restore_child_regs_after_seccomp(child);
-
-		/* Notify its ptracer if it is ready to be traced.  */
-		if (child->as_ptracee.ptracer != NULL) {
-			/* Sanity check.  */
-			assert(!child->as_ptracee.tracing_started);
-
-#ifndef __W_STOPCODE
-	#define __W_STOPCODE(sig) ((sig) << 8 | 0x7f)
-#endif
-			keep_stopped = handle_ptracee_event(child, __W_STOPCODE(SIGSTOP));
-
-			/* Note that this event was already handled by
-			 * PRoot since child->as_ptracee.ptracer was
-			 * NULL up to now.  */
-			child->as_ptracee.event4.proot.pending = false;
-			child->as_ptracee.event4.proot.value   = 0;
+	/* If the child was stopped until that moment, handle its first
+	 * event now, as if it had just come.  This child isn't stopped
+	 * anymore if it was killed in the meantime: it was restarted
+	 * towards its death from its PTRACE_EVENT_EXIT stop already.  */
+	if (child->sigstop == SIGSTOP_PENDING) {
+		if (!child->running) {
+			child->sigstop = SIGSTOP_IGNORED;
+			dispatch_event(child, child->held_event);
 		}
+	}
+	else if (child->seccomp != ENABLED && child->last_restart_how == 0)
+		await_first_stop(child);
 
-		if (!keep_stopped)
-			(void) restart_tracee(child, 0);
+	return 0;
+}
+
+/**
+ * Stop sharing the file-system name-space of @tracee with the tracees
+ * it shares it with since a clone(CLONE_FS), like unshare(CLONE_FS)
+ * does: the current working directory is copied.  With @new_mount_ns,
+ * as for unshare(CLONE_NEWNS), which implies CLONE_FS, the bindings
+ * are copied too, so the emulated mount(2) calls @tracee makes from
+ * now on don't affect the tracees it shared them with, nor the other
+ * way round (see attach_child()).  This function returns -errno if an
+ * error occurred, otherwise 0.
+ */
+int unshare_fs(Tracee *tracee, bool new_mount_ns)
+{
+	FileSystemNameSpace *previous = tracee->fs;
+	FileSystemNameSpace *fs;
+	int status;
+
+	/* No other tracee uses this name-space, so it's @tracee's own
+	 * already: only its bindings may need a copy, made in place.  */
+	if (talloc_reference_count(previous) == 0) {
+		if (!new_mount_ns)
+			return 0;
+
+		/* Its bindings are its own already.  */
+		if (   talloc_reference_count(previous->bindings.guest) == 0
+		    && talloc_reference_count(previous->bindings.host) == 0)
+			return 0;
+
+		return copy_bindings(tracee, previous);
 	}
 
-	VERBOSE(child, 1, "vpid %" PRIu64 ": pid %d", child->vpid, child->pid);
+	fs = talloc_zero(tracee, FileSystemNameSpace);
+	if (fs == NULL)
+		return -ENOMEM;
+
+	fs->cwd = talloc_strdup(fs, previous->cwd);
+	if (fs->cwd == NULL) {
+		talloc_free(fs);
+		return -ENOMEM;
+	}
+	talloc_set_name_const(fs->cwd, "$cwd");
+
+	if (previous->covered_cwd != NULL) {
+		fs->covered_cwd = talloc_strdup(fs, previous->covered_cwd);
+		if (fs->covered_cwd == NULL) {
+			talloc_free(fs);
+			return -ENOMEM;
+		}
+	}
+
+	tracee->fs = fs;
+
+	if (new_mount_ns)
+		status = copy_bindings(tracee, previous);
+	else {
+		/* Same mounts, as after a fork(2).  */
+		fs->bindings.guest = talloc_reference(fs, previous->bindings.guest);
+		fs->bindings.host  = talloc_reference(fs, previous->bindings.host);
+		status = (fs->bindings.guest == NULL || fs->bindings.host == NULL)
+			? -ENOMEM : 0;
+	}
+
+	if (status < 0) {
+		tracee->fs = previous;
+		talloc_free(fs);
+		return status;
+	}
+
+	/* The other tracees keep using it.  */
+	(void) talloc_unlink(tracee, previous);
 
 	return 0;
 }
@@ -1039,13 +1510,29 @@ int swap_config(Tracee *tracee1, Tracee *tracee2)
 	return 0;
 }
 
+/* Whether kill_all_tracees() was called.  It is called from a signal
+ * handler too.  */
+static volatile sig_atomic_t all_tracees_killed;
+
 /* Send the KILL signal to all tracees.  */
 void kill_all_tracees()
 {
 	Tracee *tracee;
 
+	all_tracees_killed = 1;
+
 	LIST_FOREACH(tracee, &tracees, link)
 		kill(tracee->pid, SIGKILL);
+}
+
+/**
+ * Tell whether PRoot sent the KILL signal to all tracees: once the
+ * tracee of --kill-on-exit terminated, or when PRoot itself received a
+ * fatal signal.
+ */
+bool were_all_tracees_killed()
+{
+	return all_tracees_killed != 0;
 }
 
 Tracees *get_tracees_list_head() {
